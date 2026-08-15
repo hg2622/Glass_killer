@@ -1,0 +1,2453 @@
+#!/usr/bin/env python3
+"""
+glass_killer_ros_node.py
+
+End-to-end ROS 2 wrapper around the glass_killer_pipeline.py clench
+vertical-rectangle plane-fitting pipeline (decision=BIGMASK_VERTICAL_SEED_OVERLAP).
+Instead of reading cloud_*.ply + rgb_*.png from disk and writing PLYs, this node
+runs the algorithm live on ROS messages and PUBLISHES the result (no disk I/O):
+
+  subscribes:
+    /glass_killer/cloud   (sensor_msgs/PointCloud2)  -- the camera-frame cloud
+                                                         published by glassKillerNode
+    /habitat/rgb          (sensor_msgs/Image, bgr8)  -- the 360 panorama RGB
+  publishes:
+    /glass_killer/planes  (sensor_msgs/PointCloud2, xyz+rgb)
+                           -- the fitted window planes + normal lines, in the
+                              SAME frame/stamp as /glass_killer/cloud so they
+                              overlay it directly in RViz (no PLY saved).
+
+It always processes the most recent (cloud, image) pair and drops anything that
+arrives while a frame is being computed, so a ~0.7 s/frame pipeline never backs
+up -- it just runs at whatever rate it can (~1.4 Hz) and skips the rest.
+
+Run it in an environment that has BOTH ROS 2 (rclpy) and the sam3/torch stack:
+
+  source /opt/ros/jazzy/setup.bash
+  source /home/all/360_camera/install/setup.bash
+  conda run -n sam3 --no-capture-output python /home/all/Glass_killer/glass_killer_ros_node.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import queue
+import threading
+from collections import deque
+from types import SimpleNamespace
+
+# Must be set BEFORE torch initializes CUDA: expandable segments trim the reserved-pool overhead and
+# avoid fragmentation OOM (see the VRAM analysis). Harmless if the caller already set it.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import numpy as np
+import cv2
+import torch
+from PIL import Image as PILImage
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from sensor_msgs.msg import Image, PointCloud2, PointField
+from std_msgs.msg import Header
+from geometry_msgs.msg import TransformStamped, PoseStamped
+from tf2_ros import StaticTransformBroadcaster
+
+
+# Fixed sensor->camera_link mount transform baked into glassKillerNode's cloud:
+# the body-frame camera rotation + (x,z,-y) viewer swap collapse to a -90 deg yaw.
+_R_STATIC = np.array([[0.0, 1.0, 0.0],
+                      [-1.0, 0.0, 0.0],
+                      [0.0, 0.0, 1.0]], dtype=np.float64)   # Rz(-90 deg)
+_T_STATIC = np.array([-0.12, -0.075, 0.255], dtype=np.float64)  # camX, camY, camZ
+
+
+def _quat_to_R(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
+    n = (qx * qx + qy * qy + qz * qz + qw * qw) ** 0.5
+    if n < 1e-12:
+        return np.eye(3)
+    qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
+    return np.array([
+        [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw),     2 * (qx * qz + qy * qw)],
+        [2 * (qx * qy + qz * qw),     1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+        [2 * (qx * qz - qy * qw),     2 * (qy * qz + qx * qw),     1 - 2 * (qx * qx + qy * qy)],
+    ], dtype=np.float64)
+
+# Reuse the newest batch pipeline (clench vertical-rectangle algorithm,
+# decision=BIGMASK_VERTICAL_SEED_OVERLAP): importing it sets up sys.path, loads the
+# sam3_backbone / ply_io / prompt_cache helpers, and
+# exposes every function we need. main() only runs under __main__, so import is
+# side-effect-safe here. This node runs the algorithm live and PUBLISHES results;
+# it never writes any PNG/PLY to disk.
+import glass_killer_pipeline as bsp
+import pinhole_da2_align as pda
+
+
+# --------------------------------------------------------------------------- #
+# Config: defaults mirror the working command at the bottom of the batch file.
+# Override any of these with ROS params of the same name (dashes -> underscores).
+# --------------------------------------------------------------------------- #
+def build_args(node: "GlassKillerNode") -> SimpleNamespace:
+    g = lambda name, default: node.declare_parameter(name, default).value
+
+    # Defaults: INT8 SAM3, 2816 student (per request).
+    ckpt = g("ckpt_path", "/home/all/Glass_killer/sam3/checkpoints/slim_2816/student_final.pt")
+    meta = g("meta_json", "/home/all/Glass_killer/sam3/checkpoints/slim_2816/mlp_pruned_meta.json")
+    feats = g("cached_text_features", "/home/all/Glass_killer/sam3/prompt_features/window_glass.pt")
+    precision = str(g("precision", "bf16")).lower()   # bf16 (default) | int8 | fp32
+
+    # Synthesize argv and let the batch's own parser fill EVERY default/type,
+    # so we never drift from the script's argument contract.
+    argv = [
+        "--habitat-dir", "/unused",
+        "--cached-text-features", feats,
+        "--prompt", *list(g("prompt", ["glass", "window"])),
+        "--max-samples", "1",
+    ]
+    if g("student", True):
+        argv.append("--student")
+    if ckpt:
+        argv += ["--ckpt-path", ckpt]
+    if meta:
+        argv += ["--meta-json", meta]
+    if precision == "int8":
+        argv.append("--int8")
+    elif precision == "bf16":
+        argv.append("--bf16")
+    argv += ["--device", g("device", "cuda")]
+    # SAM detection confidence. Raised to 0.4: at 0.2 some low-quality masks slipped through and
+    # produced bad planes. Override with -p conf_th:=<value> (batch replays should pass the same).
+    argv += ["--conf-th", str(float(g("conf_th", 0.4)))]
+    # Min seed-coverage a plane must hold to be placed (fraction). 0.0 -> no minimum, so the pipeline
+    # just keeps the best-coverage candidate. Batch default is 0.20.
+    argv += ["--clench-min-coverage-frac", str(float(g("min_cov", 0.20)))]
+    argv += ["--grounding-cell-size", str(g("grounding_cell_size", 10))]
+    # Speed knobs (live-tunable): horizontal-bar candidates per mask (0 = OFF, drops the ~2D-RANSAC
+    # bar cost) and the number of random pillar pairs tried per mask.
+    argv += ["--clench-h-max-pillars", str(int(g("clench_h_max_pillars", 2)))]
+    argv += ["--clench-random-tries", str(int(g("clench_random_tries", 15)))]
+    # Gates: occlusion check OFF by default (matches the batch --no-occ-check runs). Parallelogram
+    # check now OFF by default too (evaluating placement without it). Re-enable with par_check:=true.
+    if not bool(g("occ_check", False)):
+        argv.append("--no-occ-check")
+    if not bool(g("par_check", False)):
+        argv.append("--no-par-check")
+    # Param-check variant. DEFAULT (classic): the ORIGINAL gate -- raw 4-corner-ray touch quad,
+    # opposite-side parallelogram test, irregular-quad detection + the corner-move fallback
+    # (repairs a single bad corner), bbox retry opt-in. diag_robust_quad:=true switches to the
+    # DEPTH-AWARE robust-diagonal gate (trusted-diagonal rectangle + off-corner dh/dw residuals,
+    # 1-of-2 outlier tolerance, strict 2/2 under robust_min_az_deg for sliver masks).
+    if bool(g("diag_robust_quad", False)):
+        argv.append("--clench-diag-robust-quad")
+    argv += ["--clench-robust-min-az-deg", str(float(g("robust_min_az_deg", 8.0)))]
+    # CURVE-REPAIR corner fallback (the new irregularity rule, validated on the 60-frame panels):
+    # score the two horizontal through-corner great circles vs the mask boundary; one failed ->
+    # solve the parallel curve + shoot the good side's columns onto it; both failed -> keep raw
+    # corners. Replaces the corner-move fallback. Disable with curve_repair:=false.
+    if bool(g("curve_repair", True)):
+        argv.append("--corner-curve-repair")
+    # 360 ANGLE-PAR (opt-in): tau/length-adaptive angle gate (great-circle d3 vs plane facing) instead
+    # of the classic dv/dh side-length par test. Rescues oblique-but-correctly-facing planes. Needs
+    # curve_repair. tau reuses pinhole_par_tau_m (default 0.5 = half nav voxel).
+    if bool(g("par_360_angle", False)):
+        argv.append("--par-360-angle")
+        argv += ["--pinhole-par-tau-m", str(float(g("par_360_tau_m", 0.5)))]
+    # HORIZONTAL-BAR recovery: the edge-span restriction + tight corner-ray direction gate were
+    # discarding silhouette-supported horizontal bars. h_edge_curve=false uses ALL edge columns;
+    # h_ray_hit_tol_px loosens the direction gate (14 default was too tight for wide/oblique walls).
+    if not bool(g("h_edge_curve", True)):
+        argv.append("--no-clench-h-edge-curve")
+    argv += ["--clench-h-ray-hit-tol-px", str(float(g("h_ray_hit_tol_px", 14.0)))]
+    # Vertical-pillar COLUMN-NESS gates (validated on keysave frame 216 mask 5: 3 real mullions
+    # fill 0.57-0.91 kept, 2 scattered-stray cells fill 0.18-0.21 rejected): occupied/spanned layer
+    # fill ratio + horizontal seed extent per 1m cell. pillar_min_fill:=0 disables.
+    argv += ["--clench-pillar-depth-gap-m", str(float(g("pillar_depth_gap_m", 0.2)))]
+    argv += ["--clench-pillar-min-fill", str(float(g("pillar_min_fill", 0.5)))]
+    argv += ["--clench-pillar-max-xz-ext-m", str(float(g("pillar_max_xz_ext_m", 99.0)))]   # extent gate OFF (fill carries it)
+    # Horizontal-bar plane height: bar height now comes from the bar REP's depth (not the far
+    # endpoint), and finalize caps it to max((1+oversize) x seed height, this floor).
+    argv += ["--clench-h-clamp-height-floor-m", str(float(g("h_clamp_height_floor_m", 3.0)))]
+
+    saved = sys.argv
+    try:
+        sys.argv = ["glass_killer_ros_node"] + argv
+        args = bsp.parse_args()
+    finally:
+        sys.argv = saved
+    # Live path: keep the per-track plane-merge diagnostic OFF (it builds a string per track per plane).
+    args.track_debug = bool(g("track_debug", False))
+    return args
+
+
+def _parse_cloud_xyz(msg: PointCloud2) -> np.ndarray:
+    """Extract Nx3 float32 xyz from a PointCloud2 regardless of extra fields."""
+    off = {f.name: f.offset for f in msg.fields}
+    if not all(k in off for k in ("x", "y", "z")):
+        return np.empty((0, 3), dtype=np.float32)
+    dt = np.dtype({
+        "names": ["x", "y", "z"],
+        "formats": [np.float32, np.float32, np.float32],
+        "offsets": [off["x"], off["y"], off["z"]],
+        "itemsize": msg.point_step,
+    })
+    raw = np.frombuffer(bytes(msg.data), dtype=dt)
+    xyz = np.stack([raw["x"], raw["y"], raw["z"]], axis=1).astype(np.float32)
+    finite = np.isfinite(xyz).all(axis=1)
+    return xyz[finite]
+
+
+def _parse_cloud_xyzi(msg: PointCloud2):
+    """Extract (Nx3 xyz, N intensity) float32 from a PointCloud2 (e.g. /terrain_map, where
+    intensity = height above the estimated ground)."""
+    off = {f.name: f.offset for f in msg.fields}
+    if not all(k in off for k in ("x", "y", "z", "intensity")):
+        return np.empty((0, 3), np.float32), np.empty((0,), np.float32)
+    dt = np.dtype({
+        "names": ["x", "y", "z", "intensity"],
+        "formats": [np.float32, np.float32, np.float32, np.float32],
+        "offsets": [off["x"], off["y"], off["z"], off["intensity"]],
+        "itemsize": msg.point_step,
+    })
+    raw = np.frombuffer(bytes(msg.data), dtype=dt)
+    xyz = np.stack([raw["x"], raw["y"], raw["z"]], axis=1).astype(np.float32)
+    inten = np.asarray(raw["intensity"], np.float32)
+    finite = np.isfinite(xyz).all(axis=1) & np.isfinite(inten)
+    return xyz[finite], inten[finite]
+
+
+def _make_xyzrgb_cloud(header: Header, xyz: np.ndarray, rgb_u8: np.ndarray) -> PointCloud2:
+    """Pack xyz + rgb (uint8 Nx3, RGB order) into a PointCloud2 with an 'rgb' float field."""
+    n = int(xyz.shape[0])
+    msg = PointCloud2()
+    msg.header = header
+    msg.height = 1
+    msg.width = n
+    msg.is_bigendian = False
+    msg.is_dense = False
+    msg.fields = [
+        PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+        PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+        PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        PointField(name="rgb", offset=12, datatype=PointField.FLOAT32, count=1),
+    ]
+    msg.point_step = 16
+    msg.row_step = msg.point_step * n
+    if n == 0:
+        msg.data = b""
+        return msg
+    buf = np.zeros(n, dtype=np.dtype({
+        "names": ["x", "y", "z", "rgb"],
+        "formats": [np.float32, np.float32, np.float32, np.uint32],
+        "offsets": [0, 4, 8, 12],
+        "itemsize": 16,
+    }))
+    buf["x"] = xyz[:, 0]
+    buf["y"] = xyz[:, 1]
+    buf["z"] = xyz[:, 2]
+    r = rgb_u8[:, 0].astype(np.uint32)
+    g = rgb_u8[:, 1].astype(np.uint32)
+    b = rgb_u8[:, 2].astype(np.uint32)
+    buf["rgb"] = (r << 16) | (g << 8) | b
+    msg.data = buf.tobytes()
+    return msg
+
+
+def _make_xyzi_cloud(header: Header, xyz: np.ndarray, intensity: float) -> PointCloud2:
+    """Pack xyz + constant intensity into a PointCloud2 matching pcl::PointXYZI layout
+    (the format localPlanner's addedObstaclesHandler deserialises)."""
+    n = int(xyz.shape[0])
+    msg = PointCloud2()
+    msg.header = header
+    msg.height = 1
+    msg.width = n
+    msg.is_bigendian = False
+    msg.is_dense = True
+    msg.fields = [
+        PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+        PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+        PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        PointField(name="intensity", offset=12, datatype=PointField.FLOAT32, count=1),
+    ]
+    msg.point_step = 16
+    msg.row_step = msg.point_step * n
+    if n == 0:
+        msg.data = b""
+        return msg
+    buf = np.zeros((n, 4), dtype=np.float32)
+    buf[:, :3] = xyz
+    buf[:, 3] = float(intensity)
+    msg.data = buf.tobytes()
+    return msg
+
+
+class GlassKillerNode(Node):
+    def __init__(self):
+        super().__init__("glass_killer_plane_node")
+
+        self.args = build_args(self)
+        self.device = torch.device(self.args.device if torch.cuda.is_available() else "cpu")
+
+        self._build_models()
+
+        # latest-only buffers; processing always uses the freshest pair.
+        self._lock = threading.Lock()
+        self._latest_cloud = None
+        self._latest_image = None
+        self._latest_last_scan = None   # newest SINGLE scan (from /glass_killer/last_scan) for DA2 align
+        self._pinhole_remap = None      # cached equirect->pinhole cv2.remap maps (built once)
+        self._busy = False
+        # Watchdog timestamps (wall clock) so a background thread can tell whether the
+        # node is stuck inside _process vs simply not receiving new clouds.
+        self._t_last_cloud = 0.0
+        self._t_last_frame = 0.0
+        self._busy_since = 0.0
+        self._max_cloud_points = int(self.declare_parameter("max_cloud_points", 500000).value)
+
+        sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                history=HistoryPolicy.KEEP_LAST)
+        self.sub_cloud = self.create_subscription(
+            PointCloud2, "/glass_killer/cloud", self._on_cloud, sensor_qos)
+        # Newest SINGLE scan (no 5s stacking -> no glass see-through) for the DA2 pinhole alignment.
+        self.sub_last_scan = self.create_subscription(
+            PointCloud2, "/glass_killer/last_scan", self._on_last_scan, sensor_qos)
+        # FLOOR evidence comes from the SAM3 'floor' mask (see _process). OBSTACLE evidence (the orange
+        # cells) comes from the driver's REGISTERED /terrain_map: it is published in the MAP frame with
+        # intensity = height above ground, so its points are world-consistent (they do NOT move with the
+        # camera). We take only the obstacle points (intensity >= thresh); floor stays SAM3.
+        self.use_terrain_floor = bool(self.declare_parameter("use_terrain_floor", False).value)
+        self.use_terrain_obstacle = bool(self.declare_parameter("use_terrain_obstacle", True).value)
+        self.terrain_obstacle_thresh = float(self.declare_parameter("terrain_obstacle_thresh", 0.2).value)
+        self._latest_terrain = None                    # (xyz map-frame, intensity)
+        self.sub_terrain = self.create_subscription(
+            PointCloud2, str(self.declare_parameter("terrain_topic", "/terrain_map").value),
+            self._on_terrain, sensor_qos)
+        self.sub_image = self.create_subscription(
+            Image, "/habitat/rgb", self._on_image, sensor_qos)
+        # Camera pose in map (republished by glassKillerNode) -> lets us emit
+        # planes directly in the map frame, independent of the TF tree.
+        self._latest_pose = None
+        # Buffer recent poses WITH timestamps so a frame can be transformed by the pose from the
+        # CLOUD's capture time, not "whatever pose is latest when inference finishes". Under jitter
+        # (e.g. a co-running VLA slowing inference) the latest-pose approach places planes where the
+        # robot moved TO; capture-time matching keeps world placement locked regardless of latency.
+        self._pose_buf = deque(maxlen=200)             # (stamp_sec, R_body, T)
+        self.sub_pose = self.create_subscription(
+            PoseStamped, "/habitat/state_estimation", self._on_pose, sensor_qos)
+        self.publish_frame = self.declare_parameter("publish_frame", "map").value
+        # Debug mask-overlay images (big + small masks). OFF by default: rendering findContours +
+        # alpha-blend per mask on the full pano and publishing it costs ~150-300ms/frame. Set
+        # publish_overlays:=true to view /glass_killer/big_masks and /small_masks in RViz.
+        self.publish_overlays = bool(self.declare_parameter("publish_overlays", False).value)
+        # Keep the last N rounds of planes visible at once (so a window seen in 2
+        # consecutive runs shows both, instead of each frame flashing on/off).
+        self.stack_rounds = int(self.declare_parameter("stack_rounds", 2).value)
+        self._plane_hist = deque(maxlen=max(1, self.stack_rounds))
+        self._seed_hist = deque(maxlen=max(1, self.stack_rounds))
+        self.pub_planes = self.create_publisher(PointCloud2, "/glass_killer/planes", 2)
+        # Per-mask-colored outward seed points (the "mask color" dots).
+        self.pub_seeds = self.create_publisher(PointCloud2, "/glass_killer/seeds", 2)
+        # THIS-frame-only, world(map)-frame streams for the separate top-down map node (NOT stacked,
+        # so the accumulator can add each round exactly once). Only computed when subscribed.
+        self.pub_map_seeds = self.create_publisher(PointCloud2, "/glass_killer/map_seeds", 2)
+        self.pub_map_jump = self.create_publisher(PointCloud2, "/glass_killer/map_jump", 2)
+        # SAM3 big-mask + small-mask overlays as images (view in RViz Image display).
+        self.pub_big_masks = self.create_publisher(Image, "/glass_killer/big_masks", 2)
+        self.pub_small_masks = self.create_publisher(Image, "/glass_killer/small_masks", 2)
+
+        # Bridge the camera-local plane frame into the existing map tree, so
+        # planes render alongside /registered_scan with Fixed Frame = map.
+        # Chain becomes: camera_link -> sensor_at_scan (this static TF)
+        #                            -> map (live, published by the autonomy stack).
+        self._publish_static_camera_tf()
+
+        # Heavy work runs in the timer (fast callbacks just store latest).
+        self.create_timer(0.05, self._tick)
+        # Watchdog runs on its OWN thread, so it keeps logging even when the single
+        # threaded executor is blocked inside a long/hung _process().
+        threading.Thread(target=self._watchdog, daemon=True).start()
+
+        # GPU KEEP-WARM: this is a LAPTOP GPU that downclocks hard (to ~500 MHz / <10 W) when idle
+        # between frames, so the next SAM3 forward runs cold and ~3x slower. A tiny background matmul
+        # keeps the clocks up (this is what DA2 implicitly did before it was disabled). gpu_keep_warm:=false
+        # to turn off.
+        self.gpu_keep_warm = bool(self.declare_parameter("gpu_keep_warm", False).value)  # DA2 warms the GPU now
+        self._stop_keepwarm = False
+        self._sam3_running = False          # True ONLY during the SAM3 forward (keep-warm pauses then)
+        if self.gpu_keep_warm and self.device.type == "cuda":
+            threading.Thread(target=self._gpu_keepwarm_worker, daemon=True).start()
+            self.get_logger().info("GPU keep-warm ON (prevents laptop-GPU idle downclock; gpu_keep_warm:=false to disable)")
+
+        # Debug-visual saving runs on a SEPARATE thread so it never slows the live
+        # algorithm: every inference packages its data and enqueues it; the worker
+        # writes the same per-frame files the batch process_frame produces.
+        self.debug_save = bool(self.declare_parameter("debug_save", False).value)
+        self.debug_save_dir = str(self.declare_parameter(
+            "debug_save_dir", "/home/all/Glass_killer/glass_killer_ros_debug").value)
+        self._save_counter = 0
+        # torch.cuda.empty_cache() every N inferences (0 = never, keep the pool warm). N=1 -> nvidia-smi
+        # reads the true ~1 GB live size at a per-frame re-malloc cost; larger N trades less often.
+        self.empty_cache_every = int(self.declare_parameter("empty_cache_every", 0).value)
+        self._save_q = None
+        if self.debug_save and self.debug_save_dir:
+            os.makedirs(self.debug_save_dir, exist_ok=True)
+            # small queue + drop-on-full so a slow disk never backs up memory/latency.
+            self._save_q = queue.Queue(maxsize=int(self.declare_parameter("debug_save_queue", 2).value))
+            threading.Thread(target=self._debug_saver_worker, daemon=True).start()
+            self.get_logger().info(f"debug visuals -> {self.debug_save_dir} (async saver thread)")
+
+        # Per-frame top-down HORIZONTAL-pillar PNG. OFF by default: the node runs in "running mode" and saves
+        # NOTHING to disk unless explicitly enabled (the batch is the dev/save path). save_topdown_horiz:=true
+        # to turn it back on. (SPACE keysave is still available on demand.)
+        self.save_topdown_horiz = bool(self.declare_parameter("save_topdown_horiz", False).value)
+        self._hz_dir = str(self.declare_parameter(
+            "topdown_horiz_dir", "/home/all/Glass_killer/glass_killer_ros_topdown_horiz").value)
+        self._hz_q = None
+        if self.save_topdown_horiz and self._hz_dir:
+            os.makedirs(self._hz_dir, exist_ok=True)
+            self._hz_q = queue.Queue(maxsize=int(self.declare_parameter("topdown_horiz_queue", 2).value))
+            threading.Thread(target=self._topdown_horiz_saver_worker, daemon=True).start()
+            self.get_logger().info(f"top-down horizontal-pillar PNGs -> {self._hz_dir} (async, per frame)")
+
+        # On-demand SPACE-key snapshot: keep the last 5 inferences in a rolling buffer and, when
+        # SPACE is pressed, dump ALL their debug (ply/mask/plane + a txt log of every plane try:
+        # occlusion, params, coverage). Recording the per-try info runs inside the algorithm but
+        # is near-free (reuses the gate's occlusion); the disk write runs on its own thread.
+        self.args.clench_debug_tries = True
+        self._recent = deque(maxlen=5)
+        self._keysave_dir = str(self.declare_parameter(
+            "keysave_dir", "/home/all/Glass_killer/glass_killer_ros_keysave").value)
+        # keysave_full:=true (default) -> SPACE saves EVERYTHING (the original full debug set).
+        # keysave_full:=false -> minimal snapshot: topdown (+root copies) + seed PLY + accumulated-floor
+        # PLY only (plane-compete / seed-vs-floor debugging).
+        self.keysave_full = bool(self.declare_parameter("keysave_full", True).value)
+        self._snap_q = queue.Queue(maxsize=2)         # SPACE 5-frame full-debug snapshots
+        self._snap_counter = 0
+        threading.Thread(target=self._snapshot_saver_worker, daemon=True).start()
+        threading.Thread(target=self._key_listener, daemon=True).start()
+
+        # AUTOMATIC global-map PNG: from the first inference on, save the global floor/planes visual
+        # (the seed-vs-floor tug map) once per inference to auto_map_dir on its own thread -- no key
+        # press needed. Non-blocking (drops a frame if the writer falls behind).
+        self.auto_map_dir = str(self.declare_parameter(
+            "auto_map_dir", "/home/all/Glass_killer/glass_killer_ros_globalmap").value)
+        self.save_auto_map = bool(self.declare_parameter("save_auto_map", True).value)
+        if self.save_auto_map and self.auto_map_dir:
+            os.makedirs(self.auto_map_dir, exist_ok=True)
+        self.auto_map_min_period = float(self.declare_parameter("auto_map_min_period", 1.5).value)
+        self._last_auto_map_t = 0.0
+        self._auto_q = queue.Queue(maxsize=2)
+        threading.Thread(target=self._auto_map_worker, daemon=True).start()
+        # LOCAL TUG VIEW: per-frame PNG of the seed-vs-floor tug count in a small window around the robot.
+        self.save_local_tug = bool(self.declare_parameter("save_local_tug", False).value)
+        self.local_tug_dir = str(self.declare_parameter(
+            "local_tug_dir", "/home/all/Glass_killer/glass_killer_ros_localtug").value)
+        self.local_tug_half = int(self.declare_parameter("local_tug_half_cells", 50).value)  # +/- cells
+        if self.save_local_tug and self.local_tug_dir:
+            os.makedirs(self.local_tug_dir, exist_ok=True)
+
+        # Live top-down cloud-grid map (same visual as the batch top_down_map PNG): rendered +
+        # published as a ROS Image on its OWN thread at topdown_hz, reading only the latest
+        # inference's data -- so it never slows the plane algorithm and writes nothing to disk.
+        self.topdown_hz = float(self.declare_parameter("topdown_hz", 2.0).value)
+        # OFF by default: rendering the top-down Image holds the GIL and slows the live inference. Set
+        # publish_topdown:=true to view /glass_killer/topdown_map again.
+        self.publish_topdown = bool(self.declare_parameter("publish_topdown", False).value)
+        self.pub_topdown = self.create_publisher(Image, "/glass_killer/topdown_map", 1)
+        # Cross-frame ACCUMULATED plane map (world/map frame). ON BY DEFAULT (enable_global_map:=false
+        # to disable): /glass_killer/global_planes is the RViz wall cloud, and the SAME dense patches go
+        # out on /added_obstacles so the local planner treats the glass as hard obstacles (that is the
+        # point of Glass Killer -- glass is invisible to LiDAR). publish_added_obstacles:=false to run
+        # visualization-only. The two-panel IMAGE is gated separately by publish_global_map_image.
+        self.enable_global_map = bool(self.declare_parameter("enable_global_map", True).value)
+        self.publish_global_map_image = bool(self.declare_parameter("publish_global_map_image", False).value)
+        # ACCUMULATED-seed coverage: build a persistent world seed-count map and WEIGHT each seed's
+        # contribution to plane coverage by how many times its cell has been seen (use_accum_seed_cover).
+        self.use_accum_seed_cover = bool(self.declare_parameter("use_accum_seed_cover", False).value)
+        # REPROJECTION-SPILL eviction (motion-based depth check): reproject each placed plane into the
+        # current view and evict if it drifts off the SAM glass mask (spills onto non-glass) under motion.
+        self.reproject_evict = bool(self.declare_parameter("reproject_evict", False).value)
+        self.args.track_reproject_evict = self.reproject_evict
+        # DEPTH-SWEEP eviction (multi-hypothesis plane sweep, README §8): ray-consistent depth
+        # hypotheses raced vs the observed mask; evicts a >=1m-wrong plane after ~1m of motion at
+        # 1% false-evict, and covers head-on approach via looming. Replaces reproject_evict.
+        self.depth_sweep_evict = bool(self.declare_parameter("depth_sweep_evict", True).value)
+        self.args.track_depth_sweep_evict = self.depth_sweep_evict
+        # aggressiveness dials: bound = ln((1-b)/a) (4.55 = 1% false-evict, 2.9 = 5% ~35% faster);
+        # cal_checks = bias burn-in before evidence counts (3 robust, 2 faster).
+        # aggressive defaults chosen live (2026-08): bound 2.9 (alpha=5%) + 2-check burn-in halve
+        # time-to-evict; a false-evicted plane re-places on its next detection.
+        self.args.track_sweep_bound = float(self.declare_parameter("depth_sweep_bound", 2.9).value)
+        self.args.track_sweep_cal_checks = int(self.declare_parameter("depth_sweep_cal_checks", 2).value)
+        # A/B ablation switches (default true = production): robot-path and green-floor eviction
+        self.args.track_path_evict = bool(self.declare_parameter("path_evict", True).value)
+        self.args.track_floor_evict = bool(self.declare_parameter("floor_evict", True).value)
+        # sweep-evict snapshots (plane + downscaled scene ply) land next to the debug visuals
+        self.args.out_dir = self.debug_save_dir
+        self.args.track_spill_thresh = float(self.declare_parameter("spill_thresh", 0.20).value)
+        # SPILL TUG-OF-WAR eviction (2026-08): a check is judged only when >= spill_cov_min of the
+        # footprint is on the mask (else the count freezes). Each plane's OWN under-segmentation spill
+        # floor is calibrated over spill_base_n checks; the tug then counts EXCESS over that floor
+        # (rise +1 / fall -1, min 0) so correct planes (excess ~0) are spared and drifting ones evict.
+        self.args.track_spill_persist = int(self.declare_parameter("spill_persist", 3).value)
+        self.args.track_spill_cov_min = float(self.declare_parameter("spill_cov_min", 0.6).value)
+        self.args.track_spill_tug_start = float(self.declare_parameter("spill_tug_start", 0.10).value)
+        self.args.track_spill_base_n = int(self.declare_parameter("spill_base_n", 3).value)
+        # judged spill >= this frac -> DIRECT evict (before baseline calibration / tug)
+        self.args.track_spill_hard_frac = float(self.declare_parameter("spill_hard_frac", 0.33).value)
+        self.args.track_spill_baseline_min_m = float(self.declare_parameter("spill_baseline_min_m", 0.4).value)
+        # A spill CHECK fires every this-many metres of robot MOTION since the plane's last check (paces
+        # eviction by movement, not frame rate). spill_persist CONSECUTIVE over-threshold checks -> evict.
+        self.args.track_spill_check_move_m = float(self.declare_parameter("spill_check_move_m", 0.25).value)
+        self.args.track_spill_max = float(self.declare_parameter("spill_max", 0.50).value)   # (unused: hard-thresh mode)
+        # Spill IoU GATE: only spill-test a plane whose reprojection overlaps the 2D mask by >= this IoU.
+        self.args.track_spill_iou_min = float(self.declare_parameter("spill_iou_min", 0.50).value)
+        # Shrink every fitted plane's top+bottom inward by this fraction of its height (0.05 = 5% each end).
+        self.args.track_plane_height_shrink = float(self.declare_parameter("plane_height_shrink", 0.05).value)
+        # Spill occlusion by OTHER planes (glass is LiDAR-invisible, so a plane behind another plane is
+        # only occluded if we rasterize planes as occluders too).
+        self.args.track_spill_plane_occ = bool(self.declare_parameter("spill_plane_occ", True).value)
+        # Replace the raw silhouette corners (TL/TR/BL/BR) that seed the corner curves with the
+        # occlusion-robust good-edge-segment endpoints (iterative great-circle).
+        self.args.corner_seg_curve = bool(self.declare_parameter("corner_seg_curve", True).value)
+        # RANGE GATES: skip the spill comparison beyond spill_dist_max; never place a plane beyond
+        # place_dist_max (robot->plane distance).
+        self.args.track_spill_dist_max_m = float(self.declare_parameter("spill_dist_max_m", 10.0).value)
+        self.args.track_place_dist_max_m = float(self.declare_parameter("place_dist_max_m", 10.0).value)
+        # MASK CLAMP at placement: trim every placed plane to the 2D glass mask, so ALL RViz plane
+        # topics (they're rebuilt from the tracker) show the mask-bounded geometry. Needs the glass
+        # mask each frame (built below whenever this OR reproject/panel is on).
+        self.mask_clamp = bool(self.declare_parameter("mask_clamp", True).value)
+        self.args.track_mask_clamp = self.mask_clamp
+        # GLOBAL FLOOR CHECK on/off, and SEED dilation rings (0 = single grid cell, no spill). These
+        # affect ONLY the global-map tug; per-frame plane fitting/seed coverage is unaffected.
+        self.args.track_floor_check = bool(self.declare_parameter("floor_check", True).value)
+        self.args.track_seed_dilate = int(self.declare_parameter("seed_dilate", 1).value)
+        # Seed cell selection: grid-ring (True) = the ring of grid cells JUST OUTSIDE the mask (no pixel
+        # dilate); False = classic pixel dilate(dilate_steps) & ~mask.
+        self.args.seed_grid_ring = bool(self.declare_parameter("seed_grid_ring", False).value)
+        self.args.seed_ring_cells = int(self.declare_parameter("seed_ring_cells", 1).value)  # ring thickness (cells)
+        self.args.seed_cell_frac = float(self.declare_parameter("seed_cell_frac", 0.5).value)  # cell=mask if >= covered
+        # A floor point under a seed within this vertical tolerance (m) is the glass's own base near the
+        # ground -> keep that cell SEED (don't floor it), so a low glass (~0.5m base) still solves.
+        self.args.track_seed_floor_vtol = float(self.declare_parameter("seed_floor_vtol", 0.5).value)
+        # Save a per-frame REPROJECT panel: LEFT = top-down accumulated map (evicted planes marked red),
+        # RIGHT = RGB + reprojected plane silhouettes vs SAM mask (high-spill planes marked red).
+        self.save_reproject_panel = bool(self.declare_parameter("save_reproject_panel", False).value)
+        self.reproject_panel_dir = str(self.declare_parameter(
+            "reproject_panel_dir", "/home/all/Glass_killer/glass_killer_ros_reproject").value)
+        if self.save_reproject_panel:
+            os.makedirs(self.reproject_panel_dir, exist_ok=True)
+        self._plane_tracker = bsp._PlaneTracker(self.args)
+        # FINAL / OVERVIEW map: a SECOND, independent plane accumulator fed the same detections as the
+        # current map, but with a LOOSER (smaller) spill-eviction radius -> distant planes are never
+        # spill-pruned, so driving around builds up a stable overall plane map. Published on its own
+        # topic (/glass_killer/final_global_planes); the current map stays on /glass_killer/global_planes.
+        self.enable_final_map = bool(self.declare_parameter("enable_final_map", True).value)
+        self._final_tracker = bsp._PlaneTracker(self.args)
+        self._final_tracker.spill_dist_max = float(
+            self.declare_parameter("final_spill_dist_max_m", 5.0).value)
+        # Overview map uses a HIGHER spill threshold than the current map -> more tolerant, keeps more.
+        self._final_tracker.spill_thresh = float(
+            self.declare_parameter("final_spill_thresh", 0.35).value)
+        self.pub_final_global_planes = self.create_publisher(
+            PointCloud2, "/glass_killer/final_global_planes", 2)
+        self.pub_global_map = self.create_publisher(Image, "/glass_killer/global_map", 1)
+        self.global_plane_height_m = float(self.declare_parameter("global_plane_height_m", 2.0).value)
+        # Metric sample pitch of the dense wall patches (both the RViz cloud and the obstacle cloud):
+        # points every grid_m along AND up the wall, so plane size drives point count.
+        self.global_plane_grid_m = float(self.declare_parameter("global_plane_grid_m", 0.05).value)
+        # Pull the emitted OBSTACLE cloud in from each plane END by this much so glass doesn't bleed
+        # into an adjacent doorway/opening once the local planner inflates it by the robot clearance.
+        self.obstacle_end_inset_m = float(self.declare_parameter("obstacle_end_inset_m", 0.25).value)
+        self.pub_global_planes = self.create_publisher(PointCloud2, "/glass_killer/global_planes", 2)
+        # OBSTACLE injection mode:
+        #  "scan"  (default) -> publish glass wall points onto /registered_scan so the driver's
+        #          terrain-analysis processes them like any LiDAR return: it does ground segmentation
+        #          AND drops points above vehicleHeight (~1.5m). That is what makes DOORS work -- glass
+        #          ABOVE a doorway (transom/clerestory) is filtered out instead of hard-blocking the
+        #          opening at ground level, and low glass still becomes a proper obstacle in terrain_map.
+        #  "added" -> the old direct /added_obstacles injection (forced intensity=200, NO height filter;
+        #          reliable but blocks a door if glass continues above it).
+        #  "both"  -> publish on both.
+        self.obstacle_mode = str(self.declare_parameter("obstacle_mode", "scan").value).lower()
+        self.obstacle_scan_topic = str(self.declare_parameter("obstacle_scan_topic", "/registered_scan").value)
+        # Terrain keeps a rolling voxel grid, so re-publish the latest glass points at this rate to keep
+        # them fresh between (slower) inferences. 0 -> only publish on each inference.
+        self.obstacle_scan_hz = float(self.declare_parameter("obstacle_scan_hz", 5.0).value)
+        self.publish_added_obstacles = bool(self.declare_parameter("publish_added_obstacles", True).value)
+        self.pub_added_obstacles = self.create_publisher(PointCloud2, "/added_obstacles", 2)
+        self.pub_scan_obstacles = self.create_publisher(PointCloud2, self.obstacle_scan_topic, 5)
+        self._latest_wall_xyz = np.empty((0, 3), np.float32)   # world-frame glass points for scan republish
+        if self.obstacle_scan_hz > 0.0:
+            self.create_timer(1.0 / self.obstacle_scan_hz, self._republish_scan_obstacles)
+        # RViz copy of the obstacle walls (same dense points as /added_obstacles, dimmed track color)
+        # so the original colored-plane visual and the injected wall can be compared side by side.
+        self.pub_obstacle_walls = self.create_publisher(PointCloud2, "/glass_killer/obstacle_walls", 2)
+        self._td_lock = threading.Lock()
+        self._td_data = None
+        self._td_seq = 0
+        threading.Thread(target=self._topdown_worker, daemon=True).start()
+
+        # Save the RAW algorithm INPUT for every inference (cloud_XXXXXX.ply + rgb_XXXXXX.png, the
+        # exact format glass_killer_pipeline.py reads via --habitat-dir), so the whole run
+        # can be replayed offline with the usual batch command. Written on its own thread.
+        self.save_input = bool(self.declare_parameter("save_input", False).value)
+        self.input_save_dir = str(self.declare_parameter(
+            "input_save_dir", "/home/all/Glass_killer/glass_killer_ros_input").value)
+        self._input_q = None
+        if self.save_input and self.input_save_dir:
+            os.makedirs(self.input_save_dir, exist_ok=True)
+            self._write_input_conventions(self.input_save_dir)   # ship the axis/frame/depth doc
+            self._input_q = queue.Queue(maxsize=8)     # drop-on-full so disk never backs up latency
+            threading.Thread(target=self._input_saver_worker, daemon=True).start()
+            self.get_logger().info(f"algorithm input -> {self.input_save_dir} "
+                                   f"(replay: python glass_killer_pipeline.py --habitat-dir {self.input_save_dir} ...)")
+
+        self.get_logger().info("glass_killer_plane_node ready; waiting for /glass_killer/cloud + /habitat/rgb")
+
+    def _publish_static_camera_tf(self):
+        a = self.args
+        parent = self.declare_parameter("tf_parent_frame", "sensor_at_scan").value
+        child = self.declare_parameter("tf_child_frame", "camera_link").value
+        # Camera mount offset (from the launch camX/camY/camZ).
+        tx = self.declare_parameter("tf_tx", -0.12).value
+        ty = self.declare_parameter("tf_ty", -0.075).value
+        tz = self.declare_parameter("tf_tz", 0.255).value
+        # The body->viewer rotation collapses to a -90 deg yaw (qz,qw below).
+        # Flip the sign of tf_qz if the planes appear mirrored about vertical.
+        qz = self.declare_parameter("tf_qz", -0.70710678).value
+        qw = self.declare_parameter("tf_qw", 0.70710678).value
+
+        self._static_tf = StaticTransformBroadcaster(self)
+        t = TransformStamped()
+        t.header.stamp = self.get_clock().now().to_msg()
+        t.header.frame_id = parent
+        t.child_frame_id = child
+        t.transform.translation.x = float(tx)
+        t.transform.translation.y = float(ty)
+        t.transform.translation.z = float(tz)
+        t.transform.rotation.x = 0.0
+        t.transform.rotation.y = 0.0
+        t.transform.rotation.z = float(qz)
+        t.transform.rotation.w = float(qw)
+        self._static_tf.sendTransform(t)
+        self.get_logger().info(f"static TF {child} -> {parent} published (mount offset + yaw)")
+
+    def _build_models(self):
+        a = self.args
+        self.use_da2 = bool(self.declare_parameter("use_da2", False).value)   # OFF: no DA2 depth-jump filtering
+        use_cuda = self.device.type == "cuda"
+        self.get_logger().info(f"Building SAM3 + DA2 on {self.device} ...")
+        t0 = time.perf_counter()
+        build_dev = "cpu" if use_cuda and (a.bf16 or a.int8) else str(self.device)
+        sam = bsp.build_sam3(a, build_dev)
+        if use_cuda and a.int8:
+            sam = bsp.convert_model_linear_to_int8(sam)
+            sam = sam.to(self.device)
+            torch.cuda.empty_cache()
+        elif use_cuda and a.bf16:
+            sam = bsp.convert_model_floating_to_bf16(sam)
+            sam = sam.to(self.device)
+            torch.cuda.empty_cache()
+            bsp.add_linear_input_cast_hooks(sam)
+        else:
+            sam = sam.to(self.device)
+        sam.eval()
+        self.get_logger().info(
+            f"SAM3 precision={'int8' if a.int8 else ('bf16' if a.bf16 else 'fp32')} ckpt={a.ckpt_path}")
+        self.sam_model = sam
+        self.processor = bsp.Sam3Processor(sam, confidence_threshold=a.conf_th)
+        self.per_prompt_feats = bsp.load_per_prompt_feats(a, self.device)
+        # FLOOR-touch gate: a second SAM3 prompt ("floor") each frame -> floor points -> accumulated in the
+        # tracker -> passed to clench so floor-lying planes are rejected (matches the batch). OFF -> skipped.
+        self.floor_gate = bool(self.declare_parameter("floor_gate", True).value)
+        self._floor_prompt = list(self.declare_parameter("floor_prompt", ["floor"]).value)
+        self._floor_feats = None
+        if self.floor_gate:
+            try:
+                import copy as _copy
+                _fa = _copy.copy(a); _fa.prompt = self._floor_prompt
+                self._floor_feats = bsp.load_per_prompt_feats(_fa, self.device)
+                self.get_logger().info(f"floor-touch gate ON  (floor prompt = {self._floor_prompt})")
+            except Exception as e:
+                self._floor_feats = None
+                self.get_logger().warn(f"floor prompt features failed ({e}) -- floor gate disabled")
+        # OPEN-DOORWAY gate: a mask scoring higher on "open doorway" than glass is an OPENING, not a plane
+        # -> not solved, and its world cells are LOCKED in the tracker until doorway_cancel_frames consecutive
+        # glass frames cancel it. Separate cheap SAM3 decode (reuses the encoded image), like the floor pass.
+        self.doorway_gate = bool(self.declare_parameter("doorway_gate", False).value)  # REMOVED (2026-08): default off
+        self._doorway_prompt = list(self.declare_parameter("doorway_prompt", ["open doorway"]).value)
+        self.doorway_min_score = float(self.declare_parameter("doorway_min_score", 0.5).value)
+        self.doorway_overlap_frac = float(self.declare_parameter("doorway_overlap_frac", 0.5).value)
+        self.doorway_lock_skip_frac = float(self.declare_parameter("doorway_lock_skip_frac", 0.5).value)
+        self._doorway_feats = None
+        if self.doorway_gate:
+            try:
+                import copy as _copy
+                _cached = torch.load(a.cached_text_features, map_location="cpu", weights_only=False)
+                _cp = [str(p).lower() for p in _cached.get("prompts", [])]
+                if not all(str(p).lower() in _cp for p in self._doorway_prompt):
+                    # load_per_prompt_feats SILENTLY falls back to prompt 0 (window) for a missing prompt,
+                    # which would mass-declare glass masks as doorways -> disable the gate instead.
+                    self.doorway_gate = False
+                    self.get_logger().warn(f"doorway prompt {self._doorway_prompt} NOT in cached .pt {_cp} "
+                                           f"-- doorway gate DISABLED (regenerate the .pt with 'open doorway')")
+                else:
+                    _da = _copy.copy(a); _da.prompt = self._doorway_prompt
+                    self._doorway_feats = bsp.load_per_prompt_feats(_da, self.device)
+                    self.get_logger().info(f"open-doorway gate ON  (prompt = {self._doorway_prompt})")
+            except Exception as e:
+                self._doorway_feats = None; self.doorway_gate = False
+                self.get_logger().warn(f"doorway prompt features failed ({e}) -- doorway gate disabled")
+        # DA2 has TWO INDEPENDENT uses: (1) depth-JUMP seed filtering (use_da2), and (2) the pinhole
+        # lidar<->cam ALIGNMENT (use_pinhole_align). Build the model if EITHER is on, so alignment can run
+        # with jump-filtering OFF (use_da2:=false + use_pinhole_align:=true still loads DA2 for alignment).
+        self.use_pinhole_align = bool(self.declare_parameter("use_pinhole_align", False).value)
+        if self.use_da2 or self.use_pinhole_align:
+            self.da2_model = bsp.build_da2(a, self.device)
+            self.da2_model.eval()
+        else:
+            self.da2_model = None
+        if not self.use_da2:
+            self.get_logger().warn("DA2 depth-jump seed filtering OFF (use_da2:=false)")
+
+        # DA2 pinhole <-> last-scan alignment (corrects residual lidar<->cam extrinsic/latency per frame).
+        self._pinhole_cfg = pda.PinholeCfg(
+            out_w=int(self.declare_parameter("pinhole_w", 640).value),
+            out_h=int(self.declare_parameter("pinhole_h", 480).value),
+            fx=float(self.declare_parameter("pinhole_fx", 320.0).value),
+            fy=float(self.declare_parameter("pinhole_fy", 320.0).value),
+            cx=float(self.declare_parameter("pinhole_cx", 320.0).value),
+            cy=float(self.declare_parameter("pinhole_cy", 240.0).value),
+            yaw_deg=float(self.declare_parameter("pinhole_yaw_deg", 0.0).value),
+            pitch_deg=float(self.declare_parameter("pinhole_pitch_deg", 0.0).value),
+            pano_pixel_offset=float(a.pano_pixel_offset),
+            min_score=float(self.declare_parameter("pinhole_align_min_score", 0.90).value))
+        if self.use_pinhole_align and self.da2_model is None:   # model build failed -> can't align
+            self.use_pinhole_align = False
+            self.get_logger().warn("pinhole align disabled -- DA2 model unavailable")
+        if self.use_pinhole_align:
+            self.get_logger().info(
+                f"DA2 pinhole align ON ({self._pinhole_cfg.out_w}x{self._pinhole_cfg.out_h}, "
+                f"min_score={self._pinhole_cfg.min_score})")
+        # Save a DA2 | BEFORE | AFTER alignment panel EACH frame that aligns (opt-in; off in running mode).
+        self.save_align_panel = bool(self.declare_parameter("save_align_panel", False).value)
+        self._align_panel_dir = str(self.declare_parameter(
+            "align_panel_dir", "/home/all/Glass_killer/glass_killer_ros_align").value)
+        self.get_logger().info(f"Models ready in {time.perf_counter() - t0:.1f}s")
+
+    def _on_cloud(self, msg: PointCloud2):
+        with self._lock:
+            self._latest_cloud = msg
+            self._t_last_cloud = time.time()
+
+    def _on_terrain(self, msg: PointCloud2):
+        try:
+            xyz, inten = _parse_cloud_xyzi(msg)
+            with self._lock:
+                self._latest_terrain = (xyz, inten)
+        except Exception as e:
+            self.get_logger().warn(f"[terrain] parse failed: {e}", throttle_duration_sec=5.0)
+
+    def _on_last_scan(self, msg: PointCloud2):
+        with self._lock:
+            self._latest_last_scan = msg
+
+    def _gpu_keepwarm_worker(self):
+        """Keep the (laptop) GPU clocked up so SAM3 doesn't run cold. Sustained GPU matmul load through
+        everything EXCEPT the SAM3 forward (which sets _sam3_running) -- so the clocks are already high
+        when SAM3 starts, with no contention during it. All GPU-only (no per-iteration CPU sync) so it
+        does NOT fight the executor for the GIL during the CPU-heavy clench phase. Daemon; node lifetime."""
+        try:
+            a = torch.randn(2048, 2048, device=self.device, dtype=torch.float16)
+            b = torch.randn(2048, 2048, device=self.device, dtype=torch.float16)
+        except Exception as e:
+            self.get_logger().warn(f"GPU keep-warm disabled ({e})")
+            return
+        while rclpy.ok() and not self._stop_keepwarm:               # exits as soon as the node shuts down
+            if self._sam3_running:                                  # pause ONLY for the SAM3 forward
+                time.sleep(0.002)
+                continue
+            try:
+                for _ in range(24):                                 # sustained load -> holds clocks high
+                    b = (a @ b) * 0.001                             # GPU-only bound (no .item()/CPU sync)
+                torch.cuda.synchronize()                            # ONE sync per batch (frees GIL while GPU runs)
+            except Exception:
+                pass
+            time.sleep(0.001)
+        del a, b
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()                                 # release the keep-warm buffer on exit
+
+    def _watchdog(self):
+        """Background thread: logs the node state every few seconds, independent of the
+        executor, so a hang inside _process() is visible instead of silent."""
+        period = 5.0
+        while rclpy.ok():
+            time.sleep(period)
+            now = time.time()
+            with self._lock:
+                busy = self._busy
+                busy_since = self._busy_since
+                t_cloud = self._t_last_cloud
+                t_frame = self._t_last_frame
+            if busy and busy_since > 0.0 and (now - busy_since) > period:
+                self.get_logger().warn(
+                    f"[watchdog] STUCK in _process for {now - busy_since:.1f}s "
+                    f"(likely a CUDA OOM/wedge or a huge cloud); consider lowering "
+                    f"max_cloud_points or the C++ stackTimeWindow")
+            elif t_cloud == 0.0:
+                self.get_logger().warn("[watchdog] no /glass_killer/cloud received yet (is the C++ node / launch up?)")
+            elif (now - t_cloud) > period:
+                self.get_logger().warn(
+                    f"[watchdog] idle: no /glass_killer/cloud for {now - t_cloud:.1f}s "
+                    f"(upstream stopped? check `ros2 topic hz /glass_killer/cloud`)")
+            # healthy: stay silent (only the per-frame "inference ..." line is printed)
+
+    def _on_image(self, msg: Image):
+        with self._lock:
+            self._latest_image = msg
+
+    def _on_pose(self, msg: PoseStamped):
+        p = msg.pose.position; q = msg.pose.orientation
+        stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        entry = (stamp, bsp._quat_to_R(q.x, q.y, q.z, q.w),
+                 np.array([p.x, p.y, p.z], dtype=np.float64))
+        with self._lock:
+            self._latest_pose = msg
+            self._pose_buf.append(entry)
+
+    def _pose_at(self, stamp_msg):
+        """The buffered pose (R_body, T) nearest a given ROS stamp -- used to lock a frame's world
+        transform to its CAPTURE time. Falls back to the latest pose if the stamp is 0/unbuffered."""
+        with self._lock:
+            buf = list(self._pose_buf)
+        if not buf:
+            return None
+        target = float(stamp_msg.sec) + float(stamp_msg.nanosec) * 1e-9
+        if target <= 0.0:
+            return (buf[-1][1], buf[-1][2])
+        best = min(buf, key=lambda e: abs(e[0] - target))
+        return (best[1], best[2])
+
+    def _tick(self):
+        with self._lock:
+            if self._busy or self._latest_cloud is None or self._latest_image is None:
+                return
+            cloud_msg = self._latest_cloud
+            image_msg = self._latest_image
+            last_scan_msg = self._latest_last_scan   # newest single scan (may be None early on)
+            self._latest_cloud = None  # consume; only process fresh pairs
+            self._busy = True
+            self._busy_since = time.time()
+        try:
+            self._process(cloud_msg, image_msg, last_scan_msg)
+        except Exception as e:  # keep the node alive across bad frames
+            self.get_logger().error(f"frame failed: {e}")
+        finally:
+            with self._lock:
+                self._busy = False
+                self._busy_since = 0.0
+                self._t_last_frame = time.time()
+
+    # ---- clench vertical-rectangle pipeline (no file I/O; publishes results) ---- #
+    def _process(self, cloud_msg: PointCloud2, image_msg: Image, last_scan_msg: PointCloud2 = None):
+        a = self.args
+        # CAPTURE-TIME pose: lock this frame's world transform to the CLOUD's timestamp, sampled ONCE,
+        # so inference latency (jitter from a co-running pipeline) can't drift the placement. Used for
+        # every world transform below instead of re-fetching the ever-newer "latest" pose.
+        self._frame_pose = self._pose_at(cloud_msg.header.stamp)
+        t_start = time.perf_counter()
+        _e3 = np.empty((0, 3), np.float32)
+        _e3u = np.empty((0, 3), np.uint8)
+        PT: dict = {}                       # per-phase wall time
+        _m = time.perf_counter()
+        def _pt(key):                       # record time since the last marker, then re-arm
+            nonlocal _m
+            PT[key] = PT.get(key, 0.0) + (time.perf_counter() - _m)
+            _m = time.perf_counter()
+
+        # RGB pano from the Image message (bgr8).
+        H, W = image_msg.height, image_msg.width
+        bgr = np.frombuffer(bytes(image_msg.data), dtype=np.uint8).reshape(H, W, -1)[:, :, :3]
+        bgr = np.ascontiguousarray(bgr)
+        H_orig, W_orig = bgr.shape[:2]
+        pil_img = PILImage.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        _pt("rgb")
+
+        # Cloud -> camera frame (reference_viewer_zup convention).
+        xyz_raw = _parse_cloud_xyz(cloud_msg)
+        if xyz_raw.shape[0] == 0:
+            return
+        # Bound work/VRAM: the 5-second stacked cloud can grow large; subsample if needed.
+        if self._max_cloud_points > 0 and xyz_raw.shape[0] > self._max_cloud_points:
+            sel = np.random.default_rng(0).choice(xyz_raw.shape[0], self._max_cloud_points, replace=False)
+            xyz_raw = xyz_raw[sel]
+        _pt("cloud_parse")
+        xyz_cam_all = bsp._convert_input_cloud_to_pano_camera(xyz_raw, mode=a.projection_coord_mode)
+
+        # DA2 pinhole <-> last-scan alignment: solve the residual lidar<->cam extrinsic correction from a
+        # front pinhole view (single scan avoids the stack's glass see-through), then apply it to the whole
+        # cloud BEFORE projection so every downstream stage (range image, seeds, clench) uses aligned points.
+        align_debug = None
+        if self.use_pinhole_align and self.da2_model is not None and last_scan_msg is not None:
+            try:
+                _ls_raw = _parse_cloud_xyz(last_scan_msg)
+                if _ls_raw.shape[0] >= 50:
+                    _ls_cam = bsp._convert_input_cloud_to_pano_camera(_ls_raw, mode=a.projection_coord_mode)
+                    if self._pinhole_remap is None:
+                        self._pinhole_remap = pda.build_equirect_to_pinhole_remap(W_orig, H_orig, self._pinhole_cfg)
+                    _isz = int(a.da2_input_size)
+                    _t_al = time.perf_counter()
+                    _res = pda.align_scan_to_da2(
+                        bgr, _ls_cam,
+                        lambda _b: self.da2_model.infer_image(_b, _isz),
+                        self._pinhole_cfg, remap=self._pinhole_remap)
+                    _al_ms = (time.perf_counter() - _t_al) * 1000.0
+                    _sol = _res["pose"]; _sc = float(_res["score"])
+                    _applied = _sc >= self._pinhole_cfg.min_score
+                    if _applied:
+                        xyz_cam_all = pda.transform_pts(
+                            xyz_cam_all, _sol["rx"], _sol["ry"], _sol["rz"],
+                            _sol["tx"], _sol["ty"], _sol["tz"])
+                        self.get_logger().info(
+                            f"pinhole-align APPLIED score={_sc:.3f} ({_al_ms:.0f}ms) "
+                            f"r=({_sol['rx']:+.2f},{_sol['ry']:+.2f},{_sol['rz']:+.2f}) "
+                            f"t=({_sol['tx']:+.3f},{_sol['ty']:+.3f},{_sol['tz']:+.3f})")
+                    else:
+                        self.get_logger().warn(f"pinhole-align SKIP score={_sc:.3f} < {self._pinhole_cfg.min_score} ({_al_ms:.0f}ms)")
+                    # BEFORE = raw last-scan pinhole depth; AFTER = pose-transformed. Kept for the SPACE panel.
+                    _ls_after = pda.transform_pts(_ls_cam, _sol["rx"], _sol["ry"], _sol["rz"],
+                                                  _sol["tx"], _sol["ty"], _sol["tz"])
+                    align_debug = {
+                        "rgb": _res["rgb_pinhole"], "da2": _res["da2_depth"],
+                        "lidar_before": _res["lidar_depth"],
+                        "lidar_after": pda.project_cloud_to_pinhole_depth(_ls_after, self._pinhole_cfg),
+                        "pose": _sol, "score": _sc, "ms": _al_ms, "applied": bool(_applied),
+                        "cell": int(self._pinhole_cfg.cell_size),
+                    }
+                    if self.save_align_panel:              # DA2 | BEFORE | AFTER panel EACH align (opt-in)
+                        try:
+                            os.makedirs(self._align_panel_dir, exist_ok=True)
+                            self._save_alignment_panel(
+                                os.path.join(self._align_panel_dir, f"align_{self._save_counter:06d}.png"), align_debug)
+                        except Exception as _pe:
+                            self.get_logger().warn(f"[align-panel] save failed ({_pe})", throttle_duration_sec=5.0)
+            except Exception as _e:
+                self.get_logger().warn(f"pinhole-align failed ({_e}) -- using raw cloud")
+        _pt("pinhole_align")
+
+        ui, vi, rr, hh, valid_pts = bsp._project_pano_xyz(
+            xyz_cam_all, W_orig, H_orig,
+            min_range=a.depth_min, max_range=a.depth_max, pixel_offset=a.pano_pixel_offset)
+        pc_xyz = xyz_cam_all[valid_pts].astype(np.float32)
+        _pt("project")
+
+        # DA2 depth + geometric jump mask. DISABLED (use_da2:=false) -> no depth-jump filtering: the jump
+        # mask is empty (keeps every seed) and depth is a flat placeholder.
+        if self.use_da2:
+            with torch.no_grad():
+                depth_raw = self.da2_model.infer_image(bgr, int(a.da2_input_size))
+            depth_da2 = np.asarray(depth_raw, dtype=np.float32)
+            if depth_da2.shape[:2] != (H_orig, W_orig):
+                depth_da2 = cv2.resize(depth_da2, (W_orig, H_orig), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+            jump_bool = bsp.geometric_jump_mask_pano(
+                depth_da2, min_range=a.depth_min, max_range=a.depth_max,
+                abs_thresh=float(a.da2_jump_abs_thresh_m), spacing_multiplier=float(a.da2_jump_spacing_multiplier),
+                pixel_offset=a.pano_pixel_offset)
+            jump_dil_full = cv2.dilate(jump_bool.astype(np.uint8),
+                                       bsp.make_disk_kernel(int(a.da2_jump_dilate_px)), iterations=1).astype(bool)
+        else:
+            depth_da2 = np.zeros((H_orig, W_orig), np.float32)
+            jump_dil_full = np.zeros((H_orig, W_orig), bool)
+        _pt("da2")
+
+        # SAM3 masks + small/big bbox splat (coverage-based). Flag it so the GPU keep-warm PAUSES only
+        # for this forward (it warms through the CPU-heavy clench/seed/save gap that follows).
+        self._sam3_running = True
+        try:
+            # Encode the image ONCE (the expensive backbone), then decode the glass prompt off it. The floor
+            # prompt (below) reuses this same _sam3_state so the backbone is not paid twice.
+            _sam3_state = bsp.sam3_encode_image(self.processor, pil_img, self.device, a)
+            all_masks, all_scores, all_boxes, H_enc, W_enc = bsp.sam3_decode_prompts(
+                self.sam_model, _sam3_state, self.per_prompt_feats, a.prompt, self.device, a)
+        finally:
+            self._sam3_running = False
+        if not all_masks:
+            self._publish_planes(cloud_msg.header, _e3, _e3u)
+            self._publish_seeds(cloud_msg.header, _e3, _e3u)
+            return
+        _pt("sam3")                                   # SAM3 model forward ONLY (the neural inference)
+        small_idx, big_idx, _, _ = bsp._bbox_dual_sorted_splat_indices_with_debug(
+            all_masks, all_boxes, contain_tol=float(a.bbox_splat_tol),
+            cover_frac=float(getattr(a, "splat_cover_frac", 0.75)))
+
+        _link_px = int(getattr(a, "big_mask_link_break_px", 4))   # sever thin links, keep the biggest region
+        _irr_frac = float(getattr(a, "big_mask_irregular_min_part_frac", 0.2))  # >=2 big parts -> discard mask
+        big_masks_full = {}
+        irr_fix = []                                              # (mask_id, before, after|None, is_irregular) for the SPACE cleanup panel
+        for bi in big_idx:
+            bi = int(bi)
+            if bi >= len(all_masks):
+                continue
+            m = cv2.resize(all_masks[bi].astype(np.uint8), (W_orig, H_orig),
+                           interpolation=cv2.INTER_NEAREST).astype(bool)
+            # NEVER discard for irregularity: just sever thin links / drop stray parts and keep the biggest
+            # region (link-break). A mask with multiple parts or a thin-neck connection is fixed, not rejected.
+            cleaned = bsp._largest_region_break_links(m, _link_px).astype(bool)
+            if int((m != cleaned).sum()) > 0:                    # link-break actually trimmed a blob
+                irr_fix.append((bi, m, cleaned, False))
+            big_masks_full[bi] = cleaned
+        big_idx = [bi for bi in big_idx if int(bi) in big_masks_full]   # drop the discarded masks
+        _pt("splat")                                  # bbox splat + big-mask largest-CC (should be tiny)
+        if self.publish_overlays:
+            self._publish_big_mask_overlay(cloud_msg.header, bgr, big_idx, big_masks_full)
+        _pt("big_overlay")
+
+        # OPEN-DOORWAY declaration: a big mask is an open doorway (an OPENING, not a plane) if an
+        # "open doorway" mask overlaps it (>= doorway_overlap_frac of the mask) with a score >= the mask's
+        # glass score (and >= doorway_min_score). Cheap 2nd decode reusing the encoded image.
+        door_declared = set()
+        if self.doorway_gate and self._doorway_feats is not None and big_idx:
+            try:
+                _dm, _ds, _db, _, _ = bsp.sam3_decode_prompts(
+                    self.sam_model, _sam3_state, self._doorway_feats, self._doorway_prompt, self.device, a)
+                _dfull = [cv2.resize(m.astype(np.uint8), (W_orig, H_orig),
+                                     interpolation=cv2.INTER_NEAREST).astype(bool) for m in _dm]
+                for bi in big_idx:
+                    gm = big_masks_full[int(bi)]; ga = int(gm.sum())
+                    if ga == 0:
+                        continue
+                    gscore = float(all_scores[int(bi)]) if int(bi) < len(all_scores) else 0.0
+                    for dm, dscore in zip(_dfull, _ds):
+                        if float(dscore) < self.doorway_min_score or float(dscore) < gscore:
+                            continue
+                        if int(np.logical_and(gm, dm).sum()) / ga >= self.doorway_overlap_frac:
+                            door_declared.add(int(bi)); break
+                if door_declared:
+                    self.get_logger().info(f"open-doorway declared: {sorted(door_declared)}")
+            except Exception as _e:
+                self.get_logger().warn(f"doorway decode failed ({_e})")
+        _pt("doorway")
+
+        # 4 corner rays per big mask.
+        mask_ray_records = bsp._build_mask_corner_ray_records(
+            small_idx=big_idx, small_masks_full=big_masks_full, W=W_orig, H=H_orig, args=a)
+        _pt("rays")
+
+        # Small-mask grid seeds, then assign each seed to its big-mask owner (coverage).
+        seed_records, small_masks_full = bsp._extract_original_grid_seed_records(
+            small_idx=small_idx, all_masks=all_masks, H=H_orig, W=W_orig,
+            ui=ui, vi=vi, rr=rr, hh=hh, pc_xyz=pc_xyz, args=a, jump_dil_full=jump_dil_full,
+            big_idx=big_idx, big_masks_full=big_masks_full)
+        _pt("seed_extract")
+        if self.publish_overlays:
+            self._publish_small_mask_overlay(cloud_msg.header, bgr, small_idx, small_masks_full)
+        _pt("small_overlay")
+        seed_records, _owned, _s2b = bsp._assign_big_owners_to_seeds(
+            seed_records=seed_records, small_idx=small_idx, big_idx=big_idx,
+            all_masks=all_masks, all_boxes=all_boxes, bbox_splat_tol=float(a.bbox_splat_tol),
+            overlap_frac=float(getattr(a, "own_overlap_frac", 0.75)), big_masks_full=big_masks_full)
+        # Ownership may PROMOTE orphan small masks (no big owner) into big_idx: add them to
+        # big_masks_full and rebuild the corner rays so they get a plane like any big mask.
+        added = False
+        for bi in [int(x) for x in big_idx]:
+            if bi not in big_masks_full and bi < len(all_masks):
+                m = cv2.resize(all_masks[bi].astype(np.uint8), (W_orig, H_orig),
+                               interpolation=cv2.INTER_NEAREST).astype(bool)
+                cleaned = bsp._largest_region_break_links(m, _link_px).astype(bool)   # link-break, never discard
+                if int((m != cleaned).sum()) > 0:
+                    irr_fix.append((bi, m, cleaned, False))
+                big_masks_full[bi] = cleaned
+                added = True
+        big_idx = [bi for bi in big_idx if int(bi) in big_masks_full]   # drop discarded / unbuilt masks
+        if added:
+            mask_ray_records = bsp._build_mask_corner_ray_records(
+                small_idx=big_idx, small_masks_full=big_masks_full, W=W_orig, H=H_orig, args=a)
+        _pt("assign")
+
+        # DOORWAY lock update + skip -- on PILLAR cells only (a doorway locks just its structural columns,
+        # not every seed). A declared mask's valid vertical-pillar cells LOCK; a glass mask's pillar landing
+        # on a locked cell advances the cancel streak (2 glass pillars unlock). A mask whose pillar sits on a
+        # locked cell is skipped.
+        if self.doorway_gate and seed_records:
+            def _owns(r):
+                return [int(o) for o in (r.get("owner_big_idxs") or [int(r.get("owner_big_idx", -1))])]
+            _by = {}
+            for r in seed_records:
+                _p3 = np.asarray(r["pt"], np.float32)
+                for o in _owns(r):
+                    _by.setdefault(o, []).append(_p3)
+            _pil = {bi: bsp._mask_valid_pillar_reps(np.stack(v), a) for bi, v in _by.items() if v}
+            _pose = self._frame_pose
+            _dp = [_pil[bi] for bi in door_declared if len(_pil.get(bi, ()))]
+            _gp = [_pil[bi] for bi in _pil if bi not in door_declared and len(_pil[bi])]
+            _dp_arr = np.concatenate(_dp) if _dp else np.empty((0, 3), np.float32)
+            _gp_arr = np.concatenate(_gp) if _gp else np.empty((0, 3), np.float32)
+            self._plane_tracker.update_doorways(_dp_arr, _gp_arr, _pose)
+            if self.enable_final_map:                 # feed the overview map the same doorway evidence
+                self._final_tracker.update_doorways(_dp_arr, _gp_arr, _pose)
+            _skip = set(door_declared)
+            for bi in [int(x) for x in big_idx]:
+                if bi in _skip:
+                    continue
+                pr = _pil.get(bi)
+                if pr is not None and len(pr) and self._plane_tracker.doorway_locked_frac(pr, _pose) > 0.0:
+                    _skip.add(bi)
+            if _skip:
+                big_idx = [bi for bi in big_idx if int(bi) not in _skip]
+                self.get_logger().info(f"doorway-skip masks {sorted(_skip)}  locked_cells={len(self._plane_tracker.doorway_world)}")
+            door_skipped = _skip - set(door_declared)      # lock-skipped (NOT declared) -> keysave audit
+        else:
+            door_skipped = set()
+        _pt("doorway_lock")
+
+        # ACCUMULATED-seed coverage: add THIS frame's seeds to the world seed-count map, then tag each
+        # seed with its accumulated cell count so the clench weights coverage by persistence. Runs before
+        # clench so the current frame is included. OFF -> uniform coverage (unchanged).
+        accum_note = ""
+        if self.use_accum_seed_cover and seed_records:
+            _pose = self._frame_pose
+            if not self.enable_global_map:            # global-map path accumulates AFTER clench -> avoid double
+                self._plane_tracker.accumulate_seeds(seed_records, _pose)
+            _pts = np.asarray([r["pt"] for r in seed_records], np.float32).reshape(-1, 3)
+            _sw = self._plane_tracker.accum_counts_for(_pts, _pose)
+            for _i, _r in enumerate(seed_records):
+                _r["accum_w"] = float(_sw[_i]) if _sw[_i] > 0 else 1.0
+            if _sw.size:
+                accum_note = (f"accum_w mean={float(_sw.mean()):.1f} max={float(_sw.max()):.0f} "
+                              f"cells={len(self._plane_tracker.seed_world)}")
+        _pt("accum_seed")
+
+        # Seed points (big-mask owner color), camera frame -> viewer_zup for _to_map. Vectorized:
+        # ONE _camera_to_viewer_zup on the whole (N,3) array instead of one call per seed.
+        if seed_records:
+            seeds_cam = np.asarray([r["pt"] for r in seed_records], dtype=np.float32).reshape(-1, 3)
+            seeds_rgb = np.asarray([r["color"] for r in seed_records], dtype=np.uint8).reshape(-1, 3)
+            seeds_xyz = bsp._camera_to_viewer_zup(seeds_cam).astype(np.float32)
+        else:
+            seeds_xyz, seeds_rgb = _e3, _e3u
+        self._publish_seeds(cloud_msg.header, seeds_xyz, seeds_rgb)
+        # Feed the top-down map node with THIS frame's world-frame seed + depth-jump points (non-
+        # stacked). Only when something is subscribed, so it costs nothing otherwise.
+        if self.pub_map_seeds.get_subscription_count() > 0 or self.pub_map_jump.get_subscription_count() > 0:
+            s_map, s_fid = self._to_map(cloud_msg.header, seeds_xyz)
+            self._publish_map_cloud(self.pub_map_seeds, cloud_msg.header, s_map, s_fid)
+            jm = jump_dil_full[vi, ui] if (getattr(vi, "size", 0) and getattr(ui, "size", 0)) else np.zeros(0, bool)
+            jump_view = bsp._camera_to_viewer_zup(pc_xyz[jm]) if bool(np.any(jm)) else _e3
+            j_map, j_fid = self._to_map(cloud_msg.header, jump_view)
+            self._publish_map_cloud(self.pub_map_jump, cloud_msg.header, j_map, j_fid)
+        _pt("seed_pub")
+
+        # Clench one vertical rectangle per big mask (2 extreme pillars -> rectangle,
+        # validated by in-mask + no-occlusion against the scene depth). Run once.
+        # OCCLUSION DISABLED in the live path: passing scene_depth=None makes the clench's _validate
+        # False, so NO occlusion is ever computed or logged (independent of the occ_check flag). The
+        # scene depth is still built + stashed for the on-demand SPACE-key snapshot, which is the
+        # "revisit occlusion later" path. To re-enable occ in the live fit, pass scene_depth=scene_depth.
+        # Gated OFF for now: occlusion is disabled, so scene_depth is only useful for the debug saver's
+        # occlusion visuals. Build it ONLY when a saver is active; otherwise skip (~54ms/frame back).
+        scene_depth = (bsp._build_scene_depth_map(ui, vi, rr, W_orig, H_orig)
+                       if (self.debug_save or self._save_q is not None) else None)
+        _pt("scene_depth")
+        # FLOOR-touch gate: 2nd SAM3 "floor" prompt -> this frame's floor points -> accumulate in the world
+        # map -> query the accumulated floor near the camera (cam frame). That is what the gate rejects
+        # floor-lying planes against. None when the floor gate is off (gate then never rejects).
+        floor_gate_xyz = None
+        self._sam_floor_cam = None                     # this frame's SAM3 floor points (cam frame)
+        _floor_full = None                             # this frame's 2D floor mask (for the edge-only seed-clear)
+        if self._floor_feats is not None:
+            self._sam3_running = True
+            try:
+                # Reuse the already-encoded image state -> only the cheap grounding head runs (no re-encode).
+                _fmasks, _, _, _, _ = bsp.sam3_decode_prompts(
+                    self.sam_model, _sam3_state, self._floor_feats, self._floor_prompt, self.device, a)
+            finally:
+                self._sam3_running = False
+            _floor_full = np.zeros((H_orig, W_orig), dtype=bool)
+            for _fm in (_fmasks or []):
+                _floor_full |= cv2.resize(_fm.astype(np.uint8), (W_orig, H_orig),
+                                          interpolation=cv2.INTER_NEAREST).astype(bool)
+            _floor_xyz = np.empty((0, 3), np.float32)
+            if _floor_full.any() and len(pc_xyz):
+                _fsel = _floor_full[np.clip(vi, 0, H_orig - 1), np.clip(ui, 0, W_orig - 1)]
+                _floor_xyz = pc_xyz[_fsel].astype(np.float32)
+            _fpose = self._frame_pose
+            self._plane_tracker.accumulate_floor(_floor_xyz, _fpose)
+            if self.enable_final_map:                 # overview map keeps its own floor accumulation
+                self._final_tracker.accumulate_floor(_floor_xyz, _fpose)
+            floor_gate_xyz = self._plane_tracker.floor_points_near_camera_cam(
+                _fpose, float(getattr(a, "floor_accum_query_radius_m", 8.0)))
+            self._sam_floor_cam = _floor_xyz               # THIS frame's SAM3 floor points (cam frame)
+        _pt("floor")
+        _t_clench = time.perf_counter()
+        clench_by_mask, _, horiz_by_mask, clench_timings = bsp._compute_all_clench(
+            big_idx, mask_ray_records, seed_records, a,
+            big_masks_full=big_masks_full, scene_depth=None, W=W_orig, H=H_orig, pc_xyz=pc_xyz,
+            floor_xyz=floor_gate_xyz, floor_mask=_floor_full)
+        self._clench_wall = time.perf_counter() - _t_clench
+        self._clench_timings = clench_timings
+        _pt("clench")
+        if self._hz_q is not None:                     # per-frame top-down horizontal-pillar PNG (async)
+            try:
+                self._hz_q.put_nowait((int(self._save_counter), [int(x) for x in big_idx],
+                                       horiz_by_mask, seed_records, mask_ray_records))
+            except queue.Full:
+                pass                                   # disk can't keep up -> skip this frame's PNG
+        su, sv = int(a.plane_patch_samples_u), int(a.plane_patch_samples_v)
+
+        xyz_parts, rgb_parts = [], []
+        placed = 0
+        for bi in [int(x) for x in big_idx]:
+            res, _info = clench_by_mask.get(bi, (None, {}))
+            if res is None:
+                continue
+            corners = np.asarray(res[0], dtype=np.float32)  # TL,TR,BR,BL (camera frame)
+            patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
+            rec = mask_ray_records.get(bi)
+            col = np.asarray(rec["color_rgb"], np.uint8) if rec is not None else np.array([0, 0, 255], np.uint8)
+            xyz_parts.append(bsp._camera_to_viewer_zup(patch))
+            rgb_parts.append(np.tile(col.reshape(1, 3), (patch.shape[0], 1)))
+            placed += 1
+
+        out_xyz = np.concatenate(xyz_parts, axis=0).astype(np.float32) if xyz_parts else _e3
+        out_rgb = np.concatenate(rgb_parts, axis=0).astype(np.uint8) if rgb_parts else _e3u
+        self._publish_planes(cloud_msg.header, out_xyz, out_rgb)
+        _pt("publish_planes")
+
+        # Package this inference's data (cheap: references, one small subsample) so it can be
+        # dumped later on a SPACE keypress, and (optionally) streamed to the always-on saver.
+        fid = self._save_counter
+        self._save_counter += 1
+        scene_sub = pc_xyz
+        if scene_sub.shape[0] > 60000:
+            scene_sub = scene_sub[np.random.default_rng(0).choice(scene_sub.shape[0], 60000, replace=False)]
+        item = {
+            "fid": fid, "bgr": bgr, "depth_da2": depth_da2, "jump_dil_full": jump_dil_full,
+            "ui": ui, "vi": vi, "rr": rr, "pc_xyz": pc_xyz, "scene_sub": scene_sub.astype(np.float32),
+            "small_idx": [int(x) for x in small_idx], "big_idx": [int(x) for x in big_idx],
+            "big_masks_full": big_masks_full, "small_masks_full": small_masks_full,
+            "mask_ray_records": mask_ray_records, "seed_records": seed_records,
+            "clench_by_mask": clench_by_mask, "scene_depth": scene_depth,
+            "W": int(W_orig), "H": int(H_orig), "irregular_fix": irr_fix,
+            "horiz_by_mask": horiz_by_mask, "floor_gate_xyz": floor_gate_xyz,
+            "door_declared": set(int(x) for x in door_declared),
+            "door_skipped": set(int(x) for x in door_skipped),
+            "align_debug": align_debug,
+        }
+        self._recent.append(item)                     # rolling last-5 buffer
+        _pt("save")                                   # close out packaging so global_map is isolated
+
+        # --- cross-frame ACCUMULATED map (OFF unless enable_global_map): feed this frame's placed planes
+        # into the tracker (merge/compete in the map frame), snapshot the geometry, and publish the
+        # accumulated wall cloud. Skipped entirely when disabled so the live inference isn't slowed.
+        tracks = []; seed_centroids = []; pose_tuple = None; floor_world = None
+        _want_panel = self.publish_global_map_image or self.publish_topdown   # the ONLY consumers of the image data
+        if self.enable_global_map:
+            pose_tuple = self._frame_pose
+            # FLOOR evidence = THIS frame's SAM3 'floor' mask points -> world (capture-time pose).
+            floor_world = None
+            if pose_tuple is not None and self._sam_floor_cam is not None and len(self._sam_floor_cam):
+                floor_world = bsp._cam_to_world(
+                    np.asarray(self._sam_floor_cam, np.float64), pose_tuple)
+            # OBSTACLE evidence (orange) = REGISTERED /terrain_map obstacle points (already MAP frame,
+            # world-consistent -- no pose transform, does NOT move with the camera).
+            obst_world = None
+            if self.use_terrain_obstacle and pose_tuple is not None:
+                with self._lock:
+                    terr = self._latest_terrain
+                if terr is not None:
+                    _txyz, _tint = terr
+                    obst_world = _txyz[_tint >= self.terrain_obstacle_thresh]
+            # REPROJECT-SPILL gate needs THIS frame's glass mask (union of big masks). Occlusion uses the
+            # scene cloud (pc_xyz) directly inside the tracker (dense coarse angular depth), so no full-res
+            # depth map is built here. Built only when the gate (or its panel) is on, to avoid the cost.
+            _glass_mask = None
+            if self.reproject_evict or self.depth_sweep_evict or self.save_reproject_panel or self.mask_clamp:
+                _glass_mask = np.zeros((H_orig, W_orig), bool)
+                for _mk in (big_masks_full or {}).values():
+                    _glass_mask |= np.asarray(_mk, bool)
+            try:
+                tracker_logs = self._plane_tracker.update_from_frame(
+                    clench_by_mask, seed_records, pose_tuple, mask_ray_records=mask_ray_records,
+                    floor_cam=floor_gate_xyz, scene_cam=pc_xyz, floor_world=floor_world,
+                    obst_world=obst_world, glass_mask=_glass_mask,
+                    img_wh=(W_orig, H_orig), pano_offset=float(a.pano_pixel_offset))
+                item["tracker_logs"] = list(tracker_logs or [])   # per-frame compete/prune lines -> txt
+            except Exception as e:
+                self.get_logger().warn(f"[global-map] update failed: {e}", throttle_duration_sec=5.0)
+            tracks = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
+                       (int(tp.color[0]), int(tp.color[1]), int(tp.color[2])),
+                       bool(tp.fixed), int(tp.mask)) for tp in self._plane_tracker.planes]
+            track_vr = [(tp.v0, tp.v1) for tp in self._plane_tracker.planes]
+            self._publish_global_planes(cloud_msg.header, tracks, pose_tuple, track_vr)
+            if _want_panel:                           # world seed centroids are ONLY for the top-down image panels
+                seed_centroids = self._plane_tracker.world_seed_centroids()
+            # FINAL / OVERVIEW map: same detections, its own accumulation, looser (5 m) spill radius.
+            if self.enable_final_map:
+                try:
+                    self._final_tracker.update_from_frame(
+                        clench_by_mask, seed_records, pose_tuple, mask_ray_records=mask_ray_records,
+                        floor_cam=floor_gate_xyz, scene_cam=pc_xyz, floor_world=floor_world,
+                        obst_world=obst_world, glass_mask=_glass_mask,
+                        img_wh=(W_orig, H_orig), pano_offset=float(a.pano_pixel_offset))
+                    ftracks = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
+                                (int(tp.color[0]), int(tp.color[1]), int(tp.color[2])),
+                                bool(tp.fixed), int(tp.mask)) for tp in self._final_tracker.planes]
+                    ftrack_vr = [(tp.v0, tp.v1) for tp in self._final_tracker.planes]
+                    self._publish_final_planes(cloud_msg.header, ftracks, pose_tuple, ftrack_vr)
+                except Exception as e:
+                    self.get_logger().warn(f"[final-map] update failed: {e}", throttle_duration_sec=5.0)
+            _pt("global_map")                         # accumulation update + plane cloud publish
+            if self.save_local_tug and pose_tuple is not None:
+                try:
+                    self._save_local_tug_view(fid, pose_tuple)
+                except Exception as e:
+                    self.get_logger().warn(f"[local-tug] save failed: {e}", throttle_duration_sec=5.0)
+
+        # Snapshot AFTER the tracker update so both the SPACE debug dump and the auto global-map
+        # reflect THIS frame's accumulated tracks / tug map.
+        item["tracks"] = tracks
+        item["pose"] = pose_tuple
+        if self.enable_global_map:                    # snapshot for the GLOBAL map PNG (auto-map thread)
+            _tk = self._plane_tracker
+            item["map_snap"] = {
+                "cell_m": _tk.map_cell_m, "obst": set(_tk.obst_cells),
+                "tug_floor": dict(_tk.tug_floor), "tug_seed": dict(_tk.tug_seed),
+                "seed_weight": _tk.seed_floor_weight,
+                "gi": _tk.gi, "gj": _tk.gj, "path": list(_tk.path),
+            }
+        if self._sam_floor_cam is not None and len(self._sam_floor_cam):
+            # this frame's SAM3 floor points (already CAMERA frame) -> the recorded floor_planes PNG
+            # shows the SAME floor evidence the tracker tug judged with
+            item["terrain_floor_cam"] = np.asarray(self._sam_floor_cam, np.float32)
+        # REPROJECT panel: LEFT top-down map (evicted red) | RIGHT rgb + reprojected silhouettes.
+        if self.save_reproject_panel and self.enable_global_map and item.get("map_snap") is not None:
+            try:
+                self._save_reproject_panel(bgr, dict(self._plane_tracker._spill_debug),
+                                           item["map_snap"], tracks, fid, glass_mask=_glass_mask)
+            except Exception as e:
+                self.get_logger().warn(f"[reproject] panel failed: {e}", throttle_duration_sec=5.0)
+        # AUTO global-map PNG -- THROTTLED. The render iterates thousands of cells and holds the GIL,
+        # which was making the SPACE key sluggish; cap it to one save per auto_map_min_period seconds.
+        if self.save_auto_map and self.enable_global_map:
+            _now = time.time()
+            if _now - self._last_auto_map_t >= self.auto_map_min_period:
+                self._last_auto_map_t = _now
+                try:
+                    self._auto_q.put_nowait(item)
+                except queue.Full:
+                    pass                              # writer behind -> skip this frame (never block)
+
+        if _want_panel:                               # hand data to the async render thread only if an image is on
+            with self._td_lock:
+                self._td_data = {
+                    "pc_xyz": pc_xyz, "seed_records": seed_records, "clench_by_mask": clench_by_mask,
+                    "mask_ray_records": mask_ray_records, "pose": pose_tuple, "tracks": tracks,
+                    "seed_centroids": seed_centroids,
+                }
+                self._td_seq += 1
+        if self._save_q is not None:                  # optional always-on saver (debug_save:=true)
+            try:
+                self._save_q.put_nowait(item)
+            except queue.Full:
+                self.get_logger().warn("[debug-save] saver busy; dropped this frame's debug visuals",
+                                       throttle_duration_sec=5.0)
+        if self._input_q is not None:                 # save the RAW input for offline batch replay
+            with self._lock:
+                pose = self._latest_pose
+            pose7 = None
+            if pose is not None:
+                p = pose.pose.position; q = pose.pose.orientation
+                pose7 = (float(p.x), float(p.y), float(p.z), float(q.x), float(q.y), float(q.z), float(q.w))
+            # Per-pixel RANGE map (metres, camera frame) for the pano: the cloud projected to (u,v), nearest
+            # range per pixel. This IS the depth image that corresponds 1:1 to rgb_{fid}.png.
+            _depth_m = (scene_depth if scene_depth is not None
+                        else bsp._build_scene_depth_map(ui, vi, rr, W_orig, H_orig))
+            try:
+                self._input_q.put_nowait((fid, xyz_raw, bgr, pose7, _depth_m))
+            except queue.Full:
+                self.get_logger().warn("[input-save] saver busy; dropped this frame's input",
+                                       throttle_duration_sec=5.0)
+
+        _pt("save")
+        # Optionally release the caching-allocator pool so nvidia-smi drops to the true live size
+        # (~1 GB) instead of holding the forward's ~3.4 GB reserve. Costs a re-cudaMalloc of the next
+        # forward's activations (~100-300 ms), so it's PERIODIC: empty_cache_every=0 keeps the pool
+        # warm (fastest); N releases every N frames. Combined with expandable_segments (set above).
+        if self.empty_cache_every > 0 and (self._save_counter % self.empty_cache_every) == 0 \
+                and self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        _pt("empty_cache")
+
+        ct = getattr(self, "_clench_timings", {}) or {}
+        # print ALL clench sub-timings (sorted, biggest first) so nothing is hidden -- vertical /
+        # borrow_search / pillars_in_clench were previously not shown.
+        cbrk = "  ".join(f"{k}={v * 1e3:.0f}ms" for k, v in
+                         sorted(ct.items(), key=lambda kv: -kv[1]) if v * 1e3 >= 0.5)
+        pbrk = "  ".join(f"{k}={PT.get(k, 0.0) * 1e3:.0f}ms" for k in
+                         ("rgb", "cloud_parse", "pinhole_align", "project", "da2", "sam3", "splat",
+                          "big_overlay", "rays", "seed_extract", "small_overlay", "assign", "accum_seed",
+                          "seed_pub", "scene_depth", "floor", "clench", "publish_planes", "save",
+                          "global_map", "empty_cache"))
+        self.get_logger().info(
+            f"inference {time.perf_counter() - t_start:.2f}s  planes={placed}"
+            f"{('  ' + accum_note) if accum_note else ''}\n"
+            f"    PHASES: {pbrk}\n"
+            f"    clench[{cbrk}]")
+
+    def _pose_tuple(self):
+        """Latest /habitat/state_estimation as the batch pose (R_body, T) -- the exact form
+        bsp._cam_to_world / _world_to_cam expect. None until a pose has arrived (accumulate in the
+        camera frame until then, mirroring the batch NOPOSE path)."""
+        with self._lock:
+            pose = self._latest_pose
+        if pose is None:
+            return None
+        p = pose.pose.position; q = pose.pose.orientation
+        return (bsp._quat_to_R(q.x, q.y, q.z, q.w),
+                np.array([p.x, p.y, p.z], dtype=np.float64))
+
+    def _to_map(self, src_header: Header, xyz: np.ndarray):
+        """Transform camera-frame points into the map frame via this frame's CAPTURE-TIME pose
+        (locked at intake, not the latest). Returns (xyz_out, frame_id)."""
+        pose = getattr(self, "_frame_pose", None)
+        # Emit directly in map: P_map = R_body (R_static P_F + t_static) + T_lidar.
+        if self.publish_frame == "map" and pose is not None and xyz.shape[0] > 0:
+            R_body, T_lidar = pose[0], pose[1]
+            P_sensor = xyz.astype(np.float64) @ _R_STATIC.T + _T_STATIC
+            P_map = P_sensor @ R_body.T + T_lidar
+            return P_map.astype(np.float32), "map"
+        if self.publish_frame == "map" and pose is None:
+            self.get_logger().warn(
+                "publish_frame=map but no /habitat/state_estimation yet; "
+                "emitting in camera_link until a pose arrives", once=True)
+        return xyz, src_header.frame_id
+
+    def _publish_stacked(self, publisher, hist, src_header, xyz, rgb):
+        """Transform to map, roll the last N non-empty rounds together, publish.
+        An empty frame does NOT evict prior points, so they persist (no flashing)
+        until new points replace them."""
+        xyz, frame_id = self._to_map(src_header, xyz)
+        if xyz.shape[0] > 0:
+            hist.append((xyz, rgb))
+        if hist:
+            xyz = np.concatenate([h[0] for h in hist], axis=0)
+            rgb = np.concatenate([h[1] for h in hist], axis=0)
+        out = Header()
+        out.stamp = src_header.stamp
+        out.frame_id = frame_id
+        publisher.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+
+    def _publish_planes(self, src_header: Header, xyz: np.ndarray, rgb: np.ndarray):
+        # When the global map is on, /glass_killer/planes is driven by the TRACKER in
+        # _publish_global_planes (so it respects eviction). Skip the per-frame stacked placements here
+        # -- otherwise an evicted plane would linger in the stack visual.
+        if self.enable_global_map:
+            return
+        # FREEZE planes in the WORLD (map) frame at placement time: once transformed to map they no
+        # longer move with the camera. Retain the last `stack_rounds` non-empty placements, so a
+        # 'no detection' frame keeps the previously placed planes instead of clearing/flashing.
+        # In map mode we only retain WORLD-fixed points (frame_id=='map'); if no pose has arrived we
+        # skip rather than glue planes to the moving camera.
+        xyz, frame_id = self._to_map(src_header, xyz)
+        world_ok = (self.publish_frame != "map") or (frame_id == "map")
+        if xyz.shape[0] > 0 and world_ok:
+            self._plane_hist.append((xyz, rgb, frame_id))
+        if not self._plane_hist:
+            return
+        out_xyz = np.concatenate([h[0] for h in self._plane_hist], axis=0)
+        out_rgb = np.concatenate([h[1] for h in self._plane_hist], axis=0)
+        out = Header()
+        out.stamp = src_header.stamp
+        out.frame_id = self._plane_hist[-1][2]         # frame of the retained (world) points
+        self.pub_planes.publish(_make_xyzrgb_cloud(out, out_xyz, out_rgb))
+
+    def _publish_seeds(self, src_header: Header, xyz: np.ndarray, rgb: np.ndarray):
+        self._publish_stacked(self.pub_seeds, self._seed_hist, src_header, xyz, rgb)
+
+    def _topdown_worker(self):
+        """Own-thread render loop for the live top-down cloud-grid map. Reads only the LATEST
+        inference's data (never blocks the plane algorithm) and publishes it as a ROS Image."""
+        period = 1.0 / max(0.1, self.topdown_hz)
+        last_seq = -1
+        while rclpy.ok():
+            time.sleep(period)
+            with self._td_lock:
+                data = self._td_data
+                seq = self._td_seq
+            if data is None or seq == last_seq:
+                continue
+            last_seq = seq
+            if self.publish_topdown:                    # OFF by default (image render steals the GIL)
+                try:
+                    vis = bsp._render_topdown_cloud_grid(
+                        data["pc_xyz"], data["seed_records"], self.args,
+                        clench_by_mask=data["clench_by_mask"], mask_ray_records=data["mask_ray_records"])
+                    self._publish_image(self.pub_topdown, vis)
+                except Exception as e:
+                    self.get_logger().warn(f"[topdown] render failed: {e}", throttle_duration_sec=5.0)
+            if self.enable_global_map and self.publish_global_map_image:   # two-panel IMAGE (opt-in; pricey render)
+                try:
+                    panel = self._render_global_panel(data)
+                    self._publish_image(self.pub_global_map, panel)
+                except Exception as e:
+                    self.get_logger().warn(f"[global-map] render failed: {e}", throttle_duration_sec=5.0)
+
+    def _publish_image(self, publisher, vis):
+        msg = Image()
+        msg.header.frame_id = "map"
+        msg.height, msg.width = vis.shape[:2]
+        msg.encoding = "bgr8"
+        msg.is_bigendian = 0
+        msg.step = msg.width * 3
+        msg.data = np.ascontiguousarray(vis).tobytes()
+        publisher.publish(msg)
+
+    def _track_wall_patch(self, p0, p1, vr, up, grid_m, end_inset=0.0):
+        """Dense metric-grid samples of one tracked wall: the ground line p0->p1 extruded along `up`
+        over the track's observed world height range vr=(v0,v1) (fallback: +/- half global_plane_height_m
+        around the line height). Sample pitch is `grid_m` in BOTH directions, so a big wall gets a
+        proportionally dense filled patch instead of a fixed-count dot line.
+        end_inset (m): pull the sampling in from EACH end by this much, so the emitted obstacle stops
+        short of the plane's edges. Glass walls end at corners/doorframes, and the local planner
+        inflates every obstacle point by the robot clearance -- without the inset that inflation bleeds
+        into an adjacent doorway/opening and closes it. Insetting keeps open space open."""
+        d = np.asarray(p1, np.float64) - np.asarray(p0, np.float64)
+        length = float(np.linalg.norm(d))
+        v0, v1 = (vr if (vr is not None and vr[0] is not None and vr[1] is not None)
+                  else (None, None))
+        if v0 is None:
+            hh = 0.5 * float(self.global_plane_height_m)
+            base = float(np.dot(np.asarray(p0, np.float64), up))
+            v0, v1 = base - hh, base + hh
+        t_in = min(0.45, (end_inset / length) if length > 1e-6 else 0.0)   # cap so a short wall survives
+        nu = max(2, int(np.ceil(length * (1.0 - 2.0 * t_in) / grid_m)) + 1)
+        nv = max(2, int(np.ceil((v1 - v0) / grid_m)) + 1)
+        tu = np.linspace(t_in, 1.0 - t_in, nu)
+        heights = np.linspace(v0, v1, nv)
+        line = np.asarray(p0, np.float64)[None, :] + tu[:, None] * d[None, :]   # (nu,3) along ground line
+        line = line - np.dot(line, up)[:, None] * up[None, :]                   # strip height component
+        pts = (line[:, None, :] + heights[None, :, None] * up[None, None, :]).reshape(-1, 3)
+        return pts.astype(np.float32)
+
+    def _publish_global_planes(self, src_header: Header, tracks, pose, track_vr=None):
+        """Publish the accumulated tracks as world(map)-frame clouds, on THREE topics:
+          /glass_killer/global_planes   -- the ORIGINAL colored patch visual (fixed su x sv samples,
+                                           +/- half global_plane_height_m around the ground line).
+          /glass_killer/obstacle_walls  -- RViz copy of the OBSTACLE walls: dense metric-pitch patches
+                                           over each track's observed height range, colored like the
+                                           track but dimmed, so the two visuals can be compared.
+          /added_obstacles              -- the same dense walls as PointXYZI (intensity=200) for the
+                                           local planner (its handler clears + replaces per message, so
+                                           the FULL set goes out each frame; an empty cloud clears
+                                           stale planes when no tracks exist)."""
+        out = Header(); out.stamp = src_header.stamp; out.frame_id = "map"
+        a = self.args
+        su, sv = int(a.plane_patch_samples_u), int(a.plane_patch_samples_v)
+        hh = 0.5 * float(self.global_plane_height_m)
+        up = np.array([0.0, 0.0, 1.0]) if pose is not None else np.array([0.0, 1.0, 0.0])
+        xyz_parts, rgb_parts = [], []                  # original visual
+        oxyz_parts, orgb_parts = [], []                # dense obstacle walls
+        for ti, (apex, p0, p1, color, fixed, mask) in enumerate(tracks):
+            b, g, r = int(color[0]), int(color[1]), int(color[2])      # track colour is BGR
+            corners = np.stack([p0 + up * hh, p1 + up * hh,             # TL, TR
+                                p1 - up * hh, p0 - up * hh]).astype(np.float32)   # BR, BL
+            patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
+            xyz_parts.append(patch)
+            rgb_parts.append(np.tile(np.array([[r, g, b]], np.uint8), (patch.shape[0], 1)))
+            vr = track_vr[ti] if track_vr is not None else None
+            wall = self._track_wall_patch(p0, p1, vr, up, float(self.global_plane_grid_m),
+                                          end_inset=float(self.obstacle_end_inset_m))
+            oxyz_parts.append(wall)
+            orgb_parts.append(np.tile(np.array([[r // 2, g // 2, b // 2]], np.uint8),
+                                      (wall.shape[0], 1)))
+        xyz = (np.concatenate(xyz_parts, 0).astype(np.float32)
+               if xyz_parts else np.empty((0, 3), np.float32))
+        rgb = (np.concatenate(rgb_parts, 0).astype(np.uint8)
+               if rgb_parts else np.empty((0, 3), np.uint8))
+        self.pub_global_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+        # Drive /glass_killer/planes from the TRACKER too, so an EVICTED plane disappears from BOTH
+        # topics (the per-frame _publish_planes is skipped while the global map is on).
+        self.pub_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+        oxyz = (np.concatenate(oxyz_parts, 0).astype(np.float32)
+                if oxyz_parts else np.empty((0, 3), np.float32))
+        orgb = (np.concatenate(orgb_parts, 0).astype(np.uint8)
+                if orgb_parts else np.empty((0, 3), np.uint8))
+        self.pub_obstacle_walls.publish(_make_xyzrgb_cloud(out, oxyz, orgb))
+        # --- obstacle injection (only once poses arrive: tracker world == /state_estimation frame) ---
+        if pose is not None:
+            self._latest_wall_xyz = oxyz                   # cached for the scan-rate republish timer
+            if self.obstacle_mode in ("scan", "both"):     # let terrain-analysis decide (height-aware)
+                self.pub_scan_obstacles.publish(_make_xyzi_cloud(out, oxyz, 0.0))
+            if self.publish_added_obstacles and self.obstacle_mode in ("added", "both"):
+                self.pub_added_obstacles.publish(_make_xyzi_cloud(out, oxyz, 200.0))
+
+    def _publish_final_planes(self, src_header: Header, tracks, pose, track_vr=None):
+        """Publish the FINAL/OVERVIEW map's accumulated tracks as the colored plane visual only, on
+        /glass_killer/final_global_planes. Same colored-patch style as the current map's global_planes,
+        but NO obstacle injection -- the overview map is a viewing aid; the planner still uses the
+        current map's obstacles."""
+        out = Header(); out.stamp = src_header.stamp; out.frame_id = "map"
+        a = self.args
+        su, sv = int(a.plane_patch_samples_u), int(a.plane_patch_samples_v)
+        hh = 0.5 * float(self.global_plane_height_m)
+        up = np.array([0.0, 0.0, 1.0]) if pose is not None else np.array([0.0, 1.0, 0.0])
+        xyz_parts, rgb_parts = [], []
+        for ti, (apex, p0, p1, color, fixed, mask) in enumerate(tracks):
+            b, g, r = int(color[0]), int(color[1]), int(color[2])
+            corners = np.stack([p0 + up * hh, p1 + up * hh,
+                                p1 - up * hh, p0 - up * hh]).astype(np.float32)
+            patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
+            xyz_parts.append(patch)
+            rgb_parts.append(np.tile(np.array([[r, g, b]], np.uint8), (patch.shape[0], 1)))
+        xyz = (np.concatenate(xyz_parts, 0).astype(np.float32)
+               if xyz_parts else np.empty((0, 3), np.float32))
+        rgb = (np.concatenate(rgb_parts, 0).astype(np.uint8)
+               if rgb_parts else np.empty((0, 3), np.uint8))
+        self.pub_final_global_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+
+    def _save_local_tug_view(self, fid, pose):
+        """Per-frame PNG of the seed-vs-floor tug in a local window (+/- local_tug_half cells) around the
+        robot. Each fine (map_cell_m) cell is colored by which side leads and how strong (count 0..3):
+        GREEN = floor-dominant, MAGENTA = seed-dominant, GRAY = tied, ORANGE = obstacle. The dominant
+        count digit is drawn in each non-empty cell. Robot at the center (cyan cross)."""
+        tk = self._plane_tracker
+        tf, ts = tk.tug_floor, tk.tug_seed
+        if not tf and not ts:
+            return
+        gi, gj = tk.gi, tk.gj; mk = tk.map_cell_m
+        apex_w = bsp._cam_to_world(np.zeros((1, 3), np.float32), pose)[0]
+        ri = int(np.floor(apex_w[gi] / mk)); rj = int(np.floor(apex_w[gj] / mk))
+        R = int(self.local_tug_half); cp = 14                     # half-window cells, cell pixels
+        N = 2 * R + 1
+        img = np.full((N * cp, N * cp, 3), 20, np.uint8)          # near-black background
+        tmax = max(1, int(getattr(tk, "tug_max", 3)))
+        obst = tk.obst_cells
+        for dj in range(-R, R + 1):
+            for di in range(-R, R + 1):
+                c = (ri + di, rj + dj)
+                f = int(tf.get(c, 0)); s = int(ts.get(c, 0))
+                if f == 0 and s == 0 and c not in obst:
+                    continue
+                # image: +i -> right (col), +j -> UP (so row = R - dj)
+                col = (di + R) * cp; row = (R - dj) * cp
+                if c in obst:
+                    color = (0, 140, 255); dig = None            # orange (BGR)
+                elif f > s:
+                    v = int(90 + 55 * min(f, tmax)); color = (0, v, 0); dig = str(f)    # green
+                elif s > f:
+                    v = int(90 + 55 * min(s, tmax)); color = (v, 0, v); dig = str(s)    # magenta
+                else:
+                    color = (120, 120, 120); dig = str(f)        # tied (both > 0)
+                cv2.rectangle(img, (col, row), (col + cp - 1, row + cp - 1), color, -1)
+                if dig is not None and cp >= 12:
+                    cv2.putText(img, dig, (col + 2, row + cp - 3),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.34, (240, 240, 240), 1, cv2.LINE_AA)
+        # robot marker at window center + gridlines every 10 cells (=1 m at 0.1 m cells)
+        cc = R * cp + cp // 2
+        cv2.drawMarker(img, (cc, cc), (255, 255, 0), cv2.MARKER_CROSS, 18, 2)
+        for k in range(0, N + 1, 10):
+            cv2.line(img, (k * cp, 0), (k * cp, N * cp), (45, 45, 45), 1)
+            cv2.line(img, (0, k * cp), (N * cp, k * cp), (45, 45, 45), 1)
+        hdr = (f"frame {fid}  GREEN=floor MAGENTA=seed GRAY=tie ORANGE=obst  "
+               f"win +/-{R}cell ({R*mk:.1f}m)  cell={mk:.2f}m")
+        cv2.rectangle(img, (0, 0), (N * cp, 20), (0, 0, 0), -1)
+        cv2.putText(img, hdr, (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.imwrite(os.path.join(self.local_tug_dir, f"localtug_{fid:06d}.png"), img)
+
+    def _republish_scan_obstacles(self):
+        """Keep the glass points fresh in terrain-analysis's rolling voxel grid between inferences
+        (scan mode). Re-emits the last wall cloud onto the scan topic at obstacle_scan_hz."""
+        if self.obstacle_mode not in ("scan", "both") or self._latest_wall_xyz.shape[0] == 0:
+            return
+        hdr = Header(); hdr.stamp = self.get_clock().now().to_msg(); hdr.frame_id = "map"
+        self.pub_scan_obstacles.publish(_make_xyzi_cloud(hdr, self._latest_wall_xyz, 0.0))
+
+    def _render_global_panel(self, data):
+        """Two-panel top-down (ported from the batch process_frame): LEFT = THIS frame's placed planes
+        in the native camera frame; RIGHT = the GLOBAL accumulated tracks, world -> current camera (only
+        those in view show). Both overlay the world-accumulated seed-count numbers + the world grid."""
+        a = self.args
+        pose = data["pose"]
+        pc_xyz = data["pc_xyz"]
+        clench_by_mask = data["clench_by_mask"]
+        mask_ray_records = data["mask_ray_records"]
+        tracks = data["tracks"]
+        wc = data["seed_centroids"]
+
+        # world seed centroids -> this camera's XZ for the seed-count overlay
+        if wc:
+            cc = bsp._world_to_cam(np.array([[x, y, z] for (x, y, z, _n) in wc], np.float64), pose)
+            seed_nums = [(float(cc[i][0]), float(cc[i][2]), wc[i][3]) for i in range(len(wc))]
+        else:
+            seed_nums = []
+
+        # world pillar grid (same bins the tracker uses) projected into this camera's XZ
+        grid_lines_cam = []
+        gi, gj, g3 = (0, 1, 2) if pose is not None else (0, 2, 1)
+        bm = float(getattr(a, "clench_bin_m", 1.0))
+        rng = float(getattr(a, "topdown_max_range_m", 12.0)) + bm
+        camw = bsp._cam_to_world(np.zeros((1, 3), np.float32), pose)[0]
+        c0, c1, cz = float(camw[gi]), float(camw[gj]), float(camw[g3])
+        k0 = int(np.floor((c0 - rng) / bm)); k1 = int(np.ceil((c0 + rng) / bm))
+        l0 = int(np.floor((c1 - rng) / bm)); l1 = int(np.ceil((c1 + rng) / bm))
+
+        def wg(u, v):
+            p = np.zeros(3, np.float64); p[gi] = u; p[gj] = v; p[g3] = cz; return p
+        for k in range(k0, k1 + 1):
+            cc2 = bsp._world_to_cam(np.stack([wg(k * bm, l0 * bm), wg(k * bm, l1 * bm)]), pose)
+            grid_lines_cam.append(((float(cc2[0][0]), float(cc2[0][2])), (float(cc2[1][0]), float(cc2[1][2]))))
+        for l in range(l0, l1 + 1):
+            cc2 = bsp._world_to_cam(np.stack([wg(k0 * bm, l * bm), wg(k1 * bm, l * bm)]), pose)
+            grid_lines_cam.append(((float(cc2[0][0]), float(cc2[0][2])), (float(cc2[1][0]), float(cc2[1][2]))))
+
+        # LEFT: this frame's placed planes (native camera frame)
+        left_lines = []; left_rays = []
+        for bi, (res, _inf) in clench_by_mask.items():
+            if res is None:
+                continue
+            lc, rc = bsp._plane_ground_line_cam(res[0])
+            rec = mask_ray_records.get(int(bi))
+            crgb = np.asarray(rec["color_rgb"], np.uint8).reshape(3) if rec is not None else np.array([0, 0, 255], np.uint8)
+            col = (int(crgb[2]), int(crgb[1]), int(crgb[0]))
+            la = (float(lc[0]), float(lc[2])); ra = (float(rc[0]), float(rc[2]))
+            left_lines.append((la, ra, col, False, f"m{int(bi)}"))
+            left_rays.append(((0.0, 0.0), la, ra, col))
+        left = bsp._render_topdown_cam_view(pc_xyz, seed_nums, left_lines, a,
+                                            "current frame planes + rays", ray_sets=left_rays,
+                                            grid_lines_cam=grid_lines_cam)
+
+        # DOORWAY-locked world cells -> this camera's XZ centres (marked red on the RIGHT/global panel).
+        lock_cells_cam = []
+        for (ci, cj) in self._plane_tracker.doorway_locked_cells():
+            wp = np.zeros(3, np.float64); wp[gi] = (ci + 0.5) * bm; wp[gj] = (cj + 0.5) * bm; wp[g3] = cz
+            cc3 = bsp._world_to_cam(wp[None, :], pose)[0]
+            lock_cells_cam.append((float(cc3[0]), float(cc3[2])))
+
+        # RIGHT: global accumulated tracks (world -> this camera)
+        right_lines = []; right_rays = []; nfix = 0
+        for (apex, p0, p1, color, fixed, mask) in tracks:
+            nfix += int(fixed)
+            pc = bsp._world_to_cam(np.stack([apex, p0, p1]), pose)
+            ap = (float(pc[0][0]), float(pc[0][2]))
+            la = (float(pc[1][0]), float(pc[1][2])); ra = (float(pc[2][0]), float(pc[2][2]))
+            right_lines.append((la, ra, color, fixed, f"m{mask}"))
+            right_rays.append((ap, la, ra, color))
+        right = bsp._render_topdown_cam_view(pc_xyz, seed_nums, right_lines, a,
+                                             f"global merged in view: {len(tracks)} ({nfix} fixed)  "
+                                             f"doorway-locked cells: {len(lock_cells_cam)}",
+                                             ray_sets=right_rays, grid_lines_cam=grid_lines_cam,
+                                             mark_cells_cam=lock_cells_cam)
+        return bsp._topdown_panel(left, right, "CURRENT FRAME", "GLOBAL ACCUMULATED (in view)")
+
+    def _publish_map_cloud(self, publisher, src_header: Header, xyz: np.ndarray, frame_id: str):
+        """Publish this-frame-only world points (xyz already _to_map'd) for the top-down map node.
+        Colour is irrelevant (white); the accumulator only reads xyz."""
+        out = Header()
+        out.stamp = src_header.stamp
+        out.frame_id = frame_id
+        rgb = np.full((int(xyz.shape[0]), 3), 255, np.uint8)
+        publisher.publish(_make_xyzrgb_cloud(out, xyz.astype(np.float32), rgb))
+
+    def _save_reproject_panel(self, bgr, spill, map_snap, tracks, fid, glass_mask=None):
+        """LEFT = SAM big-mask (GREEN) vs the reprojected planes (BLUE), with their OVERLAP in YELLOW
+        (this is what the IoU gate measures). RIGHT = the RGB with each plane's reprojected surface
+        samples (GREEN=on-mask, RED=spill, GRAY=no-detection) + a per-plane spill%/iou label."""
+        thr = float(self.args.track_spill_thresh)
+        H, W = bgr.shape[:2]
+        # LEFT: green = SAM glass mask, blue = reprojected plane footprint, yellow = overlap
+        gm = np.zeros((H, W), bool) if glass_mask is None else np.asarray(glass_mask, bool)
+        plane_fp = np.zeros((H, W), bool)                      # union of all reprojected plane footprints
+        for d in spill.values():
+            u = np.asarray(d.get("u", [])); v = np.asarray(d.get("v", []))
+            if u.size:
+                plane_fp[np.clip(v, 0, H - 1).astype(np.int64), np.clip(u, 0, W - 1).astype(np.int64)] = True
+        if plane_fp.any():                                     # dilate sparse samples into a region
+            plane_fp = cv2.dilate(plane_fp.astype(np.uint8), np.ones((5, 5), np.uint8), 1).astype(bool)
+        left = (bgr.astype(np.float32) * 0.35).astype(np.uint8)   # dim RGB for context
+        left[gm & ~plane_fp] = (0, 200, 0)                     # GREEN = SAM mask only
+        left[plane_fp & ~gm] = (255, 60, 0)                    # BLUE  = reprojected plane only
+        left[gm & plane_fp] = (0, 255, 255)                   # YELLOW = overlap (intersection)
+        # RIGHT: reprojected samples on the RGB
+        right = bgr.copy()
+        for d in spill.values():
+            u = np.asarray(d.get("u", [])); v = np.asarray(d.get("v", []))
+            if u.size == 0:
+                continue
+            det = bool(d.get("det", True))                     # was there a 2D detection where it reprojects?
+            inm = np.asarray(d.get("inmask", []), bool)
+            step = max(1, u.size // 400)                       # cap points drawn
+            for k in range(0, u.size, step):
+                if not det:
+                    col = (160, 160, 160)                      # GRAY = NOT spill-judged (no 2D detection here)
+                else:
+                    col = (0, 200, 0) if (k < inm.size and inm[k]) else (0, 0, 255)
+                cv2.circle(right, (int(u[k]), int(v[k])), 1, col, -1)
+            cu, cv2v = int(np.median(u)), int(np.median(v))
+            iou = float(d.get("iou", 0.0))
+            if not det:                                        # IoU gate failed -> not spill-judged
+                lab = f"m{d['mask']} iou={iou*100:.0f}% (skip)"; lcol = (200, 200, 200)
+            else:
+                hot = d["spill"] >= thr
+                lab = (f"m{d['mask']} iou={iou*100:.0f}% spill={d['spill']*100:.0f}%"
+                       f"{' EVICT' if d.get('evicted') else ''}")
+                lcol = (0, 0, 255) if hot else (0, 255, 255)
+            cv2.putText(right, lab, (cu, max(cv2v, 14)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, lcol, 2, cv2.LINE_AA)
+        # stack to a common height
+        h = 520
+        lw = int(left.shape[1] * h / left.shape[0]); rw = int(right.shape[1] * h / right.shape[0])
+        left = cv2.resize(left, (lw, h)); right = cv2.resize(right, (rw, h))
+        panel = np.hstack([left, right])
+        cv2.putText(panel, f"frame {fid}  LEFT: GREEN=SAM mask BLUE=reproj plane YELLOW=overlap(IoU)  "
+                           f"RIGHT: GREEN=on-mask RED=spill GRAY=skip(IoU<gate)",
+                    (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.imwrite(os.path.join(self.reproject_panel_dir, f"reproject_{fid:06d}.png"), panel)
+
+    def _render_mask_overlay(self, bgr, idx_list, masks_full):
+        # Tint + outline each mask in its palette color; returns a bgr8 image.
+        img = bgr.copy().astype(np.float32)
+        for color_i, raw_si in enumerate([int(x) for x in idx_list]):
+            mask = masks_full.get(int(raw_si))
+            if mask is None or not mask.any():
+                continue
+            c_bgr = np.array(bsp.MASK_COLORS_BGR[color_i % len(bsp.MASK_COLORS_BGR)], dtype=np.float32)
+            img[mask] = img[mask] * 0.55 + c_bgr * 0.45
+            contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            cv2.drawContours(img, contours, -1, tuple(float(x) for x in c_bgr.tolist()), 1)
+        return np.ascontiguousarray(img.clip(0, 255).astype(np.uint8))
+
+    def _publish_mask_overlay(self, publisher, src_header, bgr, idx_list, masks_full):
+        img = self._render_mask_overlay(bgr, idx_list, masks_full)
+        msg = Image()
+        msg.header.stamp = src_header.stamp
+        msg.header.frame_id = src_header.frame_id
+        msg.height, msg.width = img.shape[:2]
+        msg.encoding = "bgr8"
+        msg.is_bigendian = 0
+        msg.step = msg.width * 3
+        msg.data = img.tobytes()
+        publisher.publish(msg)
+
+    def _publish_big_mask_overlay(self, src_header, bgr, big_idx, big_masks_full):
+        self._publish_mask_overlay(self.pub_big_masks, src_header, bgr, big_idx, big_masks_full)
+
+    def _publish_small_mask_overlay(self, src_header, bgr, small_idx, small_masks_full):
+        self._publish_mask_overlay(self.pub_small_masks, src_header, bgr, small_idx, small_masks_full)
+
+    # ---- async RAW-input saver: cloud_XXXXXX.ply + rgb_XXXXXX.png for batch replay ---- #
+    def _write_input_conventions(self, out_dir):
+        """Drop a CONVENTIONS.md in the input dir so another agent can decode the ply/rgb/depth/pose."""
+        txt = (
+            "# glass_killer input conventions\n\n"
+            "Per-frame (XXXXXX = frame id), same instant:\n"
+            "  cloud_XXXXXX.ply  raw 3D points (xyzrgb ascii; rgb is gray placeholder, ignore)\n"
+            "  rgb_XXXXXX.png    equirectangular panorama, OpenCV BGR\n"
+            "  depth_XXXXXX.png  per-pixel RANGE map for the pano, uint16 MILLIMETRES (0 = no point)\n"
+            "  pose_XXXXXX.txt   sensor pose in map frame: px py pz qx qy qz qw\n\n"
+            "FRAMES\n"
+            "  Cloud PLY = VIEWER Z-UP (default --projection-coord-mode reference_viewer_zup):\n"
+            "    +X right, +Y forward, +Z up, metres, origin = sensor.\n"
+            "  Camera/optical frame (pano rays + fitting): +X right, +Y down, +Z forward.\n"
+            "    cam = [x,-z,y] from viewer;  viewer = [x,z,-y] from cam.\n"
+            "  Map frame (z-up), for poses:\n"
+            "    world = ( viewer_zup(cam) @ R_STATIC.T + T_STATIC ) @ R_body.T + T\n"
+            "    R_STATIC = Rz(-90 deg),  T_STATIC = [-0.12,-0.075,0.255]  (fixed mount)\n"
+            "    R_body = quat_to_R(qx,qy,qz,qw),  T = [px,py,pz]  (from pose file)\n\n"
+            "PANORAMA (rgb + depth), W x H (e.g. 1920x640):\n"
+            "  alpha = (u - W/2 - 1)*2*pi/W   (azimuth, +u -> right/+X)\n"
+            "  beta  = (v - H/2 - 1)*2*pi/W   (elevation, +v -> down/+Y)\n"
+            "  ray_cam = [cos(beta)*sin(alpha), sin(beta), cos(beta)*cos(alpha)]  (unit)\n"
+            "  centre pixel -> +Z (forward).\n\n"
+            "DEPTH VALUE = RANGE (Euclidean distance from sensor along the ray), NOT Z-depth.\n"
+            "  range_m = depth_png[v,u]/1000.0            # 0 = no point\n"
+            "  point_cam = range_m * ray_cam(u,v)         # +X right, +Y down, +Z fwd\n"
+            "  point_viewer = [point_cam[0], point_cam[2], -point_cam[1]]  # back to z-up cloud frame\n"
+        )
+        try:
+            with open(os.path.join(out_dir, "CONVENTIONS.md"), "w") as f:
+                f.write(txt)
+        except Exception as e:
+            self.get_logger().warn(f"[input-save] could not write CONVENTIONS.md: {e}")
+
+    def _input_saver_worker(self):
+        while rclpy.ok():
+            got = self._input_q.get()
+            if got is None:
+                break
+            fid, xyz_raw, bgr, pose7, depth_m = got
+            try:
+                xyz = np.asarray(xyz_raw, np.float32)
+                rgb = np.full((xyz.shape[0], 3), 128, np.uint8)   # placeholder color; batch recomputes
+                bsp.write_ply_xyzrgb_ascii(
+                    os.path.join(self.input_save_dir, f"cloud_{fid:06d}.ply"), xyz, rgb)
+                cv2.imwrite(os.path.join(self.input_save_dir, f"rgb_{fid:06d}.png"), bgr)
+                if depth_m is not None:                           # per-pixel RANGE (m) -> uint16 PNG in MILLIMETRES
+                    dmm = np.clip(np.nan_to_num(np.asarray(depth_m, np.float32), nan=0.0) * 1000.0,
+                                  0, 65535).astype(np.uint16)     # 0 = no cloud point at that pixel
+                    cv2.imwrite(os.path.join(self.input_save_dir, f"depth_{fid:06d}.png"), dmm)
+                if pose7 is not None:                             # px py pz qx qy qz qw (sensor in map)
+                    with open(os.path.join(self.input_save_dir, f"pose_{fid:06d}.txt"), "w") as pf:
+                        pf.write(" ".join(f"{v:.6f}" for v in pose7) + "\n")
+            except Exception as e:
+                self.get_logger().error(f"[input-save] frame {fid} failed: {e}")
+            finally:
+                self._input_q.task_done()
+
+    # ---- async debug-visual saver (runs on its own thread, off the algorithm) ---- #
+    def _debug_saver_worker(self):
+        while rclpy.ok():
+            item = self._save_q.get()
+            if item is None:
+                break
+            try:
+                self._save_debug_frame(item)
+            except Exception as e:
+                self.get_logger().error(f"[debug-save] frame {item.get('fid')} failed: {e}")
+            finally:
+                self._save_q.task_done()
+
+    def _topdown_horiz_saver_worker(self):
+        """Render + write the per-frame top-down HORIZONTAL-pillar PNG on its own thread (off the algorithm)."""
+        while rclpy.ok():
+            got = self._hz_q.get()
+            if got is None:
+                break
+            fid, big_idx, horiz_by_mask, seed_records, mask_ray_records = got
+            try:
+                bsp._save_topdown_horizontal_pillars_image(
+                    os.path.join(self._hz_dir, f"topdown_horiz_pillars_frame{fid:06d}.png"),
+                    big_idx, horiz_by_mask, seed_records, mask_ray_records, self.args)
+            except Exception as e:
+                self.get_logger().warn(f"[topdown-horiz] frame {fid} failed: {e}", throttle_duration_sec=5.0)
+            finally:
+                self._hz_q.task_done()
+
+    def _save_alignment_panel(self, path, ad):
+        """3-panel pinhole alignment: LEFT = DA2 inference (dense pinhole depth, turbo); CENTER = BEFORE
+        (front pinhole RGB dimmed + raw last-1s lidar depth as grid dots); RIGHT = AFTER the solved pose.
+        Title carries score, the 6-DOF pose, and the alignment inference time (ms)."""
+        rgb = np.ascontiguousarray(ad["rgb"])
+        cell = int(ad.get("cell", 8))
+        da2 = ad.get("da2")
+        db, da = ad["lidar_before"], ad["lidar_after"]
+        # shared colour scale from the valid BEFORE depths (fallback to AFTER), so both panels compare
+        valid = db[db > 0.01]
+        if valid.size < 8:
+            valid = da[da > 0.01]
+        lo, hi = (float(np.percentile(valid, 2)), float(np.percentile(valid, 98))) if valid.size else (0.5, 8.0)
+        hi = max(hi, lo + 1e-3)
+
+        def _dots(depth):
+            vis = (rgb.astype(np.float32) * 0.45).astype(np.uint8)
+            gd, gv = pda._build_grid_fast(depth, cell)
+            rr, cc = np.where(gv)
+            for r, c in zip(rr.tolist(), cc.tolist()):
+                t = int(np.clip((gd[r, c] - lo) / (hi - lo), 0.0, 1.0) * 255)
+                col = cv2.applyColorMap(np.array([[t]], np.uint8), cv2.COLORMAP_TURBO)[0, 0]
+                cv2.circle(vis, (c * cell + cell // 2, r * cell + cell // 2),
+                           max(2, cell // 2 - 1), (int(col[0]), int(col[1]), int(col[2])), -1)
+            return vis
+
+        def _dense(depth):                                # DA2: full dense depth map as a turbo colormap
+            h, w = rgb.shape[:2]
+            vis = np.zeros((h, w, 3), np.uint8)
+            if depth is None:
+                return vis
+            dv = np.asarray(depth, np.float32)
+            m = dv > 0.01
+            if m.any():
+                v = dv[m]; lo2, hi2 = float(np.percentile(v, 2)), float(np.percentile(v, 98))
+                hi2 = max(hi2, lo2 + 1e-3)
+                t = np.clip((dv - lo2) / (hi2 - lo2), 0.0, 1.0)
+                cm = cv2.applyColorMap((t * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+                vis[m] = cm[m]
+            return vis
+
+        def _label(img, txt):
+            cv2.putText(img, txt, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(img, txt, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+            return img
+
+        p = ad["pose"]
+        left = _label(_dense(da2), "DA2 inference (pinhole depth)")
+        center = _label(_dots(db), "BEFORE (last-1s scan)")
+        right = _label(_dots(da),
+                       f"AFTER {'APPLIED' if ad['applied'] else 'SKIP'} score={ad['score']:.3f} "
+                       f"{ad['ms']:.0f}ms  r=({p['rx']:+.2f},{p['ry']:+.2f},{p['rz']:+.2f}) "
+                       f"t=({p['tx']:+.3f},{p['ty']:+.3f},{p['tz']:+.3f})")
+        div = np.full((left.shape[0], 4, 3), (90, 90, 90), np.uint8)
+        cv2.imwrite(path, np.hstack([left, div, center, div, right]))
+
+    def _save_floor_planes_png(self, it, out_dir):
+        """GLOBAL (world-frame) accumulated map PNG: WHOLE floor accumulator auto-scaled to fit --
+        GREEN floor / PURPLE determined-nonfloor / ORANGE obstacle + global tracks + robot path."""
+        fid = int(it["fid"])
+        try:
+            snap = it.get("map_snap")
+            if snap is None:
+                return
+            _gp = bsp._render_global_floor_map(snap, it.get("tracks") or [])
+            cv2.imwrite(os.path.join(out_dir, f"floor_planes_frame{fid:06d}.png"), _gp)
+        except Exception as e:
+            self.get_logger().warn(f"[keysave] global map render failed for frame {fid}: {e}")
+
+    def _save_debug_frame(self, it, base_dir=None):
+        """Write per-frame debug files. keysave_full:=true (DEFAULT) saves EVERY output
+        (masks/curves/DA2/tries/occlusion/...). keysave_full:=false saves only the minimal
+        plane-compete set: top-down clench PNG (+snapshot-root copy), seed-points PLY and
+        accumulated-floor PLY."""
+        a = self.args
+        fid = int(it["fid"])
+        frame_dir = os.path.join(base_dir or self.debug_save_dir, f"frame_{fid:06d}")
+        os.makedirs(frame_dir, exist_ok=True)
+        bgr = it["bgr"]
+        full = bool(getattr(self, "keysave_full", True))
+        scene_depth = None
+        if full:
+            jq = int(getattr(a, "jpeg_quality", 92))
+            # Occlusion is OFF in the live path, so scene_depth may be None. The occlusion-based debug
+            # outputs need it, so rebuild it here (on the saver thread) from the stashed ui/vi/rr.
+            scene_depth = it.get("scene_depth")
+            if scene_depth is None and it.get("rr") is not None:
+                scene_depth = bsp._build_scene_depth_map(it["ui"], it["vi"], it["rr"], it["W"], it["H"])
+
+            # big-mask overlay PNG (masks_frame*, same as the batch)
+            bsp._save_big_mask_debug_image(
+                os.path.join(frame_dir, f"masks_frame{fid:06d}.png"),
+                bgr, it["big_masks_full"], it["mask_ray_records"], door_declared=it.get("door_declared"))
+            # CURVE-REPAIR overlay (replaces the old corner_move/ irregularity debug): per big mask the
+            # two through-corner great circles drawn through the FINAL corners + the repair verdict.
+            try:
+                self._save_curve_repair_overlay(
+                    os.path.join(frame_dir, f"curve_repair_frame{fid:06d}.png"),
+                    bgr, it["big_masks_full"], it["mask_ray_records"])
+            except Exception as e:
+                self.get_logger().warn(f"[keysave] curve-repair overlay failed for frame {fid}: {e}")
+            # small-mask overlay PNG (matches the /glass_killer/small_masks topic)
+            cv2.imwrite(os.path.join(frame_dir, f"small_masks_frame{fid:06d}.png"),
+                        self._render_mask_overlay(bgr, it["small_idx"], it["small_masks_full"]))
+            # DA2 pinhole<->lidar alignment BEFORE|AFTER panel (original vs transformed lidar depth dots).
+            if it.get("align_debug") is not None:
+                try:
+                    self._save_alignment_panel(
+                        os.path.join(frame_dir, f"pinhole_align_frame{fid:06d}.png"), it["align_debug"])
+                except Exception as e:
+                    self.get_logger().warn(f"[align-panel] frame {fid} failed: {e}")
+            # DA2 depth + jump overlay images, and the DA2 jump points PLY
+            bsp._save_da2_debug_outputs(frame_dir, fid, bgr, it["depth_da2"], it["jump_dil_full"], jq)
+            bsp._save_da2_jump_points_ply(frame_dir, fid, it["pc_xyz"], it["ui"], it["vi"], it["jump_dil_full"])
+            # downscaled scene cloud (the same subsample the top-down uses), gray, camera->viewer
+            _scene = it.get("scene_sub")
+            if _scene is not None and len(_scene) > 0:
+                bsp._save_points_ply(os.path.join(frame_dir, f"scene_downscaled_frame{fid:06d}.ply"),
+                                     np.asarray(_scene, np.float32), np.full((len(_scene), 3), 160, np.uint8))
+            # seed points PLY (owner-colored)
+            bsp._save_seed_points_ply(
+                os.path.join(frame_dir, f"seed_points_frame{fid:06d}.ply"), it["seed_records"])
+        # accumulated near-camera floor: GREEN = kept (gate verdicts against), RED = REMOVED (seed-clear or
+        # occupancy dropped it). Same removal the gate applies, so the PLY shows what got cleared.
+        _floor = it.get("floor_gate_xyz")
+        if full and _floor is not None and len(_floor) > 0:
+            _floor = np.asarray(_floor, np.float32)
+            _seed_pts = (np.stack([np.asarray(r["pt"], np.float32) for r in it.get("seed_records", [])])
+                         if it.get("seed_records") else np.empty((0, 3), np.float32))
+            _fkeep = bsp._floor_gate_keep_mask(
+                _floor, _seed_pts, float(getattr(a, "clench_floor_seed_clear_m", 0.25)), scene_xyz=it.get("pc_xyz"),
+                occ_cell_m=float(getattr(a, "clench_floor_occ_cell_m", 0.2)),
+                occ_above_min_m=float(getattr(a, "clench_floor_occ_above_min_m", 0.2)),
+                occ_above_max_m=float(getattr(a, "clench_floor_occ_above_max_m", 2.0)),
+                occ_min_pts=int(getattr(a, "clench_floor_occ_min_pts", 3)),
+                occ_ground_pct=float(getattr(a, "clench_floor_occ_ground_pct", 90.0)))
+            _frgb = np.where(_fkeep[:, None], np.array([0, 220, 0], np.uint8),
+                             np.array([230, 0, 0], np.uint8)).astype(np.uint8)
+            bsp._save_points_ply(os.path.join(frame_dir, f"floor_points_frame{fid:06d}.ply"), _floor, _frgb)
+        # top-down clench PNG (in the frame folder, AND copied to the SNAPSHOT ROOT so one keysave
+        # folder shows all 5 frames' top-downs side by side without opening each frame folder)
+        _td_path = os.path.join(frame_dir, f"topdown_clench_frame{fid:06d}.png")
+        bsp._save_topdown_seed_ray_clench_image(
+            _td_path,
+            big_idx=it["big_idx"], mask_ray_records=it["mask_ray_records"],
+            seed_records=it["seed_records"], scene_xyz=it["scene_sub"], args=a,
+            clench_by_mask=it["clench_by_mask"],
+            floor_xyz=_floor)                              # per-cell WHITE=seed / CYAN=floor counts
+        try:
+            import shutil as _sh
+            _sh.copyfile(_td_path, os.path.join(base_dir or self.debug_save_dir,
+                                                f"topdown_clench_frame{fid:06d}.png"))
+        except Exception as e:
+            self.get_logger().warn(f"[keysave] topdown root copy failed for frame {fid}: {e}")
+        # FLOOR-GRID + GLOBAL-PLANES PNG (same as the batch floor_planes_frame*.png). Saved in BOTH
+        # full and minimal modes.
+        self._save_floor_planes_png(it, frame_dir)
+        if not full:                                       # MINIMAL keysave ends here
+            return
+        # ray PLY + plane PLY (reuses the precomputed clench, no recompute)
+        bsp._save_clench_rays_and_planes(
+            frame_dir=frame_dir, frame_id=fid, big_idx=it["big_idx"],
+            mask_ray_records=it["mask_ray_records"], seed_records=it["seed_records"],
+            args=a, clench_by_mask=it["clench_by_mask"])
+        # occlusion visual: planes drawn solid, eating the RGB they occlude
+        bsp._save_clench_occlusion_image(
+            os.path.join(frame_dir, f"plane_occlusion_frame{fid:06d}.png"),
+            bgr, it["clench_by_mask"], it["mask_ray_records"], scene_depth,
+            it["W"], it["H"], a)
+        # per-try clench dump: each pillar-pair try's plane PNG + PLY (+ occluded points)
+        bsp._save_clench_debug_tries(
+            frame_dir, fid, it["clench_by_mask"], it["mask_ray_records"],
+            bgr, scene_depth, it["W"], it["H"], a)
+        # txt log of every plane try: occlusion, params, coverage
+        self._save_tries_log(os.path.join(frame_dir, f"plane_tries_frame{fid:06d}.txt"), it)
+        # BEFORE|AFTER panels for the irregular-mask cleanup, at the snapshot ROOT (not per-frame) so all
+        # verdicts sit together: link_break_masks/ (trimmed) + irregular_masks/ (discarded). Only masks the
+        # cleanup actually touched are written -> no touched mask means the folders never get created.
+        root = base_dir or self.debug_save_dir
+        for (mid, before, after, is_irr) in it.get("irregular_fix", []):
+            bsp._save_mask_cleanup_debug(bgr, it["W"], it["H"], before, after, is_irr, root, fid, mid)
+        # mask corner-move FALLBACK: per-frame subfolder with a BEFORE|AFTER panel (raw vs moved 4 ray
+        # corners) for each mask that used it -> frame_XXXXXX/mask_fallback/f{frame}_m{mask}.png. Folder is
+        # only created if at least one mask in this frame used the fallback.
+        bsp._save_corner_move_debug(bgr, it["W"], it["H"], it["clench_by_mask"], it["mask_ray_records"],
+                                    frame_dir, fid, subdir="mask_fallback")
+        # top-down HORIZONTAL pillars (bars), only when at least one big mask actually has a bar
+        _hbm = it.get("horiz_by_mask") or {}
+        if any(_hbm.get(int(b)) for b in it["big_idx"]):
+            bsp._save_topdown_horizontal_pillars_image(
+                os.path.join(frame_dir, f"topdown_horiz_pillars_frame{fid:06d}.png"),
+                it["big_idx"], _hbm, it["seed_records"], it["mask_ray_records"], a)
+
+    def _save_curve_repair_overlay(self, path, bgr, big_masks_full, mask_ray_records):
+        """Per big mask: mask contour + the top/bottom through-corner great circles (through the
+        FINAL corners) + corners as dots + the curve-repair verdict. Verdict colors: normal
+        (yellow/magenta) = clean, GREEN = this line was repaired, RED = nofix-both."""
+        H, W = bgr.shape[:2]
+        po = float(getattr(self.args, "pano_pixel_offset", 1.0))
+        vis = (bgr.astype(np.float32) * 0.6).astype(np.uint8)
+
+        def _curve(vis_, n, u0, u1, col, thick):
+            us = np.arange(int(u0), int(u1) + 1, 2, dtype=np.float64)
+            th = (us - W / 2.0 - po) * (2.0 * np.pi / W)
+            ny = float(n[1])
+            if abs(ny) < 1e-8 or us.size < 2:
+                return
+            ph = np.arctan(-(float(n[0]) * np.sin(th) + float(n[2]) * np.cos(th)) / ny)
+            vs = H / 2.0 + po + ph * W / (2.0 * np.pi)
+            ok = np.isfinite(vs) & (vs >= 0) & (vs < H)
+            pts = np.stack([us, vs], 1)
+            for s in np.split(np.arange(len(us)), np.where(np.diff(ok.astype(int)) != 0)[0] + 1):
+                if len(s) > 1 and ok[s[0]]:
+                    cv2.polylines(vis_, [np.round(pts[s]).astype(np.int32)], False, col, thick, cv2.LINE_AA)
+
+        for bi, mk in (big_masks_full or {}).items():
+            rec = mask_ray_records.get(int(bi))
+            if rec is None or mk is None or not np.asarray(mk).any():
+                continue
+            cr = rec.get("curve_repair") or {}
+            status = str(cr.get("status", "off"))
+            C = np.asarray(rec.get("corners_uv", []), np.float64).reshape(-1, 2)
+            cont, _ = cv2.findContours(np.asarray(mk, np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            cb = tuple(int(x) for x in np.asarray(rec["color_rgb"])[::-1])
+            cv2.drawContours(vis, cont, -1, cb, 1)
+            if C.shape[0] != 4:
+                continue
+            ys, xs = np.where(np.asarray(mk, bool))
+            u0, u1 = max(0, int(xs.min()) - 40), min(W - 1, int(xs.max()) + 40)
+            r = [np.asarray(bsp._pano_pixel_to_unit_ray_cam(float(u), float(v), W, H, pixel_offset=po),
+                            np.float64) for (u, v) in C]
+            for (a, b, base_col, lbl) in ((0, 1, (0, 255, 255), "top"), (3, 2, (255, 0, 255), "bot")):
+                n = np.cross(r[a], r[b]); nn = float(np.linalg.norm(n))
+                if nn < 1e-9:
+                    continue
+                col, thick = base_col, 1
+                if status == f"fixed-{lbl}":
+                    col, thick = (80, 255, 80), 2                  # this line was solved/repaired
+                elif status == "nofix-both":
+                    col, thick = (0, 0, 255), 2
+                _curve(vis, n / nn, u0, u1, col, thick)
+            Cp = rec.get("corners_uv_pre")                     # BEFORE-repair corners: gray + pull-line
+            if Cp is not None:
+                Cp = np.asarray(Cp, np.float64).reshape(-1, 2)
+                for k in range(min(4, Cp.shape[0])):
+                    q = (int(round(Cp[k][0])), int(round(Cp[k][1])))
+                    p = (int(round(C[k][0])), int(round(C[k][1])))
+                    if abs(q[0] - p[0]) + abs(q[1] - p[1]) > 2:
+                        cv2.circle(vis, q, 3, (160, 160, 160), 1, cv2.LINE_AA)
+                        cv2.line(vis, q, p, (160, 160, 160), 1, cv2.LINE_AA)
+            for k in range(4):
+                p = (int(round(C[k][0])), int(round(C[k][1])))
+                cv2.circle(vis, p, 4, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(vis, p, 4, (0, 0, 0), 1, cv2.LINE_AA)
+            _f = lambda x: "n/a" if x is None else f"{x*100:.0f}%"
+            txt = f"b{int(bi)} {status} t={_f(cr.get('top'))} b={_f(cr.get('bot'))}"
+            if cr.get("expanded_px"):
+                txt += f" exp={cr.get('expanded_px', 0):.0f}px"
+            if status.startswith("fixed"):
+                txt += f" moved={cr.get('moved_px', 0):.0f}px"
+            cv2.putText(vis, txt, (int(xs.mean()), int(ys.mean())), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(vis, txt, (int(xs.mean()), int(ys.mean())), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(vis, "curve repair: yellow/magenta=clean  GREEN=repaired line  RED=nofix-both  o=final corners",
+                    (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.imwrite(path, vis)
+
+    def _save_tries_log(self, path, it):
+        """Write a human-readable txt: the solver params, then per big mask every pillar-pair try
+        with its occlusion %, parallelogram pass, occlusion pass, and seed-coverage score."""
+        a = self.args
+        pnames = ["clench_max_occ_frac", "clench_occ_expand_frac", "clench_random_tries",
+                  "clench_side_diff_frac", "clench_vert_stretch_frac", "clench_seed_cover_tol_m",
+                  "clench_bin_m", "clench_layer_m", "clench_min_layers",
+                  "clench_floor_touch_reject_frac", "clench_floor_touch_radius_m",
+                  "clench_diag_robust_quad", "clench_robust_min_az_deg",
+                  "clench_pillar_min_fill", "clench_pillar_max_xz_ext_m",
+                  "clench_h_clamp_height_floor_m"]
+        lines = [f"frame {int(it['fid']):06d}", "params:"]
+        lines += [f"  {p} = {getattr(a, p, None)}" for p in pnames]
+        # Doorway audit: DECLARED masks are openings (never solved); SKIPPED masks had pillars on
+        # doorway-locked world cells (removed from big_idx BEFORE clench) -- both are why a mask
+        # can appear in masks_frame*.png but be absent from the topdown / tries below.
+        _dd, _ds = sorted(it.get("door_declared") or []), sorted(it.get("door_skipped") or [])
+        if _dd or _ds:
+            lines.append(f"doorway: declared={_dd}  lock-skipped={_ds}")
+        for bi, (res, info) in it["clench_by_mask"].items():
+            rec = it["mask_ray_records"].get(int(bi))
+            crgb = np.asarray(rec["color_rgb"], np.uint8).reshape(3) if rec is not None else np.zeros(3, np.uint8)
+            reason = (info or {}).get("reason", "no result")
+            cr = rec.get("curve_repair") if rec is not None else None
+            crs = ""
+            if cr is not None:
+                _f = lambda x: "n/a" if x is None else f"{x*100:.0f}%"
+                crs = (f"  curve[{cr.get('status')} top={_f(cr.get('top'))} bot={_f(cr.get('bot'))}"
+                       + (f" moved={cr.get('moved_px', 0):.0f}px" if str(cr.get('status', '')).startswith('fixed') else "")
+                       + "]")
+            lines.append(f"\nmask {int(bi)} RGB({int(crgb[0])},{int(crgb[1])},{int(crgb[2])})  "
+                         f"placed={res is not None}  {reason}{crs}")
+            # Show every plane try with its OWN dv/dh + coverage. Sort so the ACCEPTED plane (the
+            # highest-coverage passer -- the one actually placed) is listed FIRST, then the rest.
+            tries = list((info or {}).get("debug_tries", []) or [])
+            tries.sort(key=lambda t: (0 if t.get("passed") else 1, -float(t.get("cov", 0.0))))
+            marked = False
+            for t in tries:
+                C = np.asarray(t["corners"], np.float32)
+                w = float(np.linalg.norm(C[0] - C[1])); h = float(np.linalg.norm(C[0] - C[3]))
+                occ = t.get("occ", float("nan")); o1 = t.get("occ1", float("nan")); o2 = t.get("occ2", float("nan"))
+                jj = int(t.get("j", 0))
+                lbl = (f"HORIZ({t['i']})" if jj == -3 else
+                       (f"BORROW m{t.get('borrow_mask', -1)}" if jj < 0 else f"pair({t['i']},{t['j']})"))
+                ps = t.get("par_sides")                       # sides of the shape the gate actually tested
+                pr = t.get("par_robust")                      # robust-diagonal gate: per-corner residuals
+                if pr is not None and not pr.get("degen") and pr.get("res"):
+                    _seg = ",".join(
+                        (f"{r_['corner']}:no-touch" if not r_.get("touched", False) else
+                         f"{r_['corner']}:dh={r_['dh']*100:.0f}%/dw={r_['dw']*100:.0f}%{'' if r_['ok'] else '!'}")
+                        for r_ in pr["res"])
+                    _out = pr.get("outlier")
+                    _st = f" az={pr['az_span_deg']:.0f}deg STRICT" if pr.get("strict") else ""
+                    par_str = (f"robust[{_seg} {int(pr.get('n_ok', 0))}/2"
+                               f"{' outlier=' + _out if _out else ''}{_st}]")
+                elif pr is not None:
+                    par_str = "robust[DEGENERATE]"
+                elif ps is not None:
+                    vL_, vR_, hT_, hB_ = [float(x) for x in ps]
+                    dv = abs(vL_ - vR_) / max(vL_, vR_, 1e-9) * 100.0
+                    dh = abs(hT_ - hB_) / max(hT_, hB_, 1e-9) * 100.0
+                    par_str = f"dv={dv:4.0f}% dh={dh:4.0f}%"
+                else:
+                    par_str = "dv= n/a dh= n/a"
+                mark = ""
+                if res is not None and t.get("passed") and not marked:
+                    mark = "  <== ACCEPTED"; marked = True
+                _ff = t.get("floor_frac", None)                # floor-touch coverage of this try's footprint
+                floor_str = f"  floor={_ff * 100:3.0f}%" if _ff is not None else "  floor= n/a"
+                _cl = t.get("cov_local")                       # long-bar azimuth-windowed coverage
+                if _cl is not None:
+                    floor_str += f"  covL={_cl * 100:3.0f}%"
+                _px = t.get("par_px")                          # pixel-space par defect (companion metric)
+                if _px is not None:
+                    par_str += f" px={_px:.0f}"
+                lines.append(
+                    f"  {lbl:<16s}  cov={float(t.get('cov', 0.0)) * 100:5.1f}%  {par_str}  "
+                    f"par_ok={str(bool(t.get('par_ok'))):5s}  passed={str(bool(t.get('passed'))):5s}  "
+                    f"plane={w:.2f}x{h:.2f}m  occ={occ * 100:5.1f}%(f={o1 * 100:.0f}% b={o2 * 100:.0f}%)"
+                    f"{floor_str}{mark}")
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+
+    # ---- keyboard control (own thread, needs a TTY) ---- #
+    #   s          -> dump the last 5 inferences' FULL debug
+    #   SPACE      -> pause/resume the rosbag (rosbag2 player TogglePaused service)
+    #   UP / DOWN  -> rosbag playback faster / slower (SetRate service)
+    def _key_listener(self):
+        import sys, select
+        try:
+            import termios, tty
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+        except Exception:
+            self.get_logger().warn("[keys] no TTY on stdin; keyboard control disabled "
+                                   "(run the node in a terminal to enable)")
+            return
+        self._bag_setup_clients()
+        try:
+            tty.setcbreak(fd)
+            self.get_logger().info("[keys] s=save 5 frames | SPACE=pause/resume bag | UP/DOWN=faster/slower")
+            while rclpy.ok():
+                r, _, _ = select.select([sys.stdin], [], [], 0.2)
+                if not r:
+                    continue
+                ch = sys.stdin.read(1)
+                if ch in ("s", "S"):
+                    self._trigger_snapshot_save()
+                elif ch == " ":
+                    self._bag_toggle_pause()
+                elif ch == "\x1b":                        # ESC -> maybe an arrow escape sequence
+                    seq = ""
+                    if select.select([sys.stdin], [], [], 0.02)[0]:
+                        seq = sys.stdin.read(2)
+                    if seq == "[A":
+                        self._bag_change_rate(1.5)        # UP -> faster
+                    elif seq == "[B":
+                        self._bag_change_rate(1.0 / 1.5)  # DOWN -> slower
+        finally:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            except Exception:
+                pass
+
+    def _bag_setup_clients(self):
+        """Service clients that drive the rosbag2 player (bag runs with --disable-keyboard-controls,
+        so the node is the single keyboard owner and forwards pause/rate to it)."""
+        self._bag_rate = 1.0
+        self._bag_toggle_cli = self._bag_rate_cli = None
+        try:
+            from rosbag2_interfaces.srv import TogglePaused, SetRate
+            player = str(self.declare_parameter("bag_player_node", "/rosbag2_player").value)
+            self._bag_toggle_cli = self.create_client(TogglePaused, f"{player}/toggle_paused")
+            self._bag_rate_cli = self.create_client(SetRate, f"{player}/set_rate")
+            self._SetRate = SetRate
+        except Exception as e:
+            self.get_logger().warn(f"[keys] rosbag2 control unavailable ({e}); SPACE/arrows disabled")
+
+    def _bag_toggle_pause(self):
+        from rosbag2_interfaces.srv import TogglePaused
+        if self._bag_toggle_cli is None or not self._bag_toggle_cli.service_is_ready():
+            self.get_logger().warn("[keys] bag player not up yet; SPACE ignored", throttle_duration_sec=3.0)
+            return
+        self._bag_toggle_cli.call_async(TogglePaused.Request())
+        self.get_logger().info("[keys] SPACE -> toggled bag pause")
+
+    def _bag_change_rate(self, factor):
+        if self._bag_rate_cli is None or not self._bag_rate_cli.service_is_ready():
+            self.get_logger().warn("[keys] bag player not up yet; rate change ignored",
+                                   throttle_duration_sec=3.0)
+            return
+        self._bag_rate = float(np.clip(self._bag_rate * factor, 0.1, 10.0))
+        req = self._SetRate.Request(); req.rate = self._bag_rate
+        self._bag_rate_cli.call_async(req)
+        self.get_logger().info(f"[keys] bag rate -> {self._bag_rate:.2f}x")
+
+    def _trigger_snapshot_save(self):
+        snap = list(self._recent)                     # shallow copy of the rolling last-5 buffer
+        if not snap:
+            self.get_logger().warn("[keys] no inferences buffered yet")
+            return
+        self._snap_counter += 1
+        try:
+            self._snap_q.put_nowait((self._snap_counter, snap))
+            self.get_logger().info(f"[keys] s -> snapshot #{self._snap_counter} "
+                                   f"({len(snap)} frames, full debug)")
+        except queue.Full:
+            self.get_logger().warn("[keys] previous snapshot still saving; ignored this 's'")
+
+    def _snapshot_saver_worker(self):
+        """SPACE snapshots: save all 5 buffered frames' FULL debug set into one keysave dir."""
+        while rclpy.ok():
+            got = self._snap_q.get()
+            if got is None:
+                break
+            snap_id, items = got
+            try:
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                out_dir = os.path.join(self._keysave_dir, f"keysave_{stamp}_{snap_id:03d}")
+                os.makedirs(out_dir, exist_ok=True)
+                for it in items:
+                    self._save_debug_frame(it, base_dir=out_dir)
+            except Exception as e:
+                self.get_logger().error(f"[keysave] snapshot #{snap_id} failed: {e}")
+            finally:
+                self._snap_q.task_done()
+
+    def _auto_map_worker(self):
+        """AUTOMATIC per-inference global-map PNG: save the seed-vs-floor tug map + the accumulating
+        plane_tracker_log.txt to auto_map_dir. Runs from the first inference on, no key press."""
+        while rclpy.ok():
+            item = self._auto_q.get()
+            if item is None:
+                break
+            try:
+                self._save_floor_planes_png(item, self.auto_map_dir)
+                self._append_tracker_log(item, self.auto_map_dir)
+            except Exception as e:
+                self.get_logger().error(f"[auto-map] save failed: {e}")
+            finally:
+                self._auto_q.task_done()
+
+    def _append_tracker_log(self, it, out_dir):
+        """Append this inference's plane-tracker decisions to <out_dir>/plane_tracker_log.txt: the
+        per-plane compete rows (mask, colour, compete-rule, VS, seeds, RESULT) and every PRUNE /
+        GREEN-HIT line -- so the floor % that removed a plane is recorded next to each removal."""
+        logs = it.get("tracker_logs")
+        if not logs:
+            return
+        fid = int(it["fid"])
+        try:
+            with open(os.path.join(out_dir, "plane_tracker_log.txt"), "a") as f:
+                f.write("=" * 78 + "\n")
+                f.write(f"  FRAME {fid:06d}   tracks={len(it.get('tracks') or [])}\n")
+                f.write("=" * 78 + "\n")
+                for ln in logs:
+                    f.write(ln + "\n")
+                f.write("\n")
+        except Exception as e:
+            self.get_logger().warn(f"[keysave] tracker-log append failed for frame {fid}: {e}")
+
+
+def main():
+    rclpy.init()
+    node = GlassKillerNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node._stop_keepwarm = True          # stop the GPU keep-warm promptly (GPU idles back down)
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+# # terminal 1 — the C++ provider (5-sec stacked cloud + rgb + pose, no disk writes)
+# ros2 launch extrinsic_latency_calib glass_killer.launch
+
+# # terminal 2 — the algorithm node (int8 SAM 2816, clench, publish-only)
+# source /opt/ros/jazzy/setup.bash
+# source /home/all/360_camera/install/setup.bash
+# 
+
+
+# source /opt/ros/jazzy/setup.bash
+# source /home/all/360_camera/install/setup.bash
+# conda run -n sam3 --no-capture-output python /home/all/Glass_killer/glass_killer_ros_node.py --ros-args -p use_da2:=false -p save_input:=true
+
+# run glass killer:
+# source /opt/ros/jazzy/setup.bash
+# source /home/all/360_camera/install/setup.bash
+# conda run -n sam3 --no-capture-output python /home/all/Glass_killer/glass_killer_ros_node.py --ros-args -p use_da2:=false

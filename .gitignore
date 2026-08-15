@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pt
+*.pth
+*.ply
+*.mcap
+*_out/
+out/
+*.egg-info/
+.DS_Store
+ros_provider/build/
+ros_provider/install/
+ros_provider/log/
