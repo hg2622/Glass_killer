@@ -77,6 +77,24 @@ GPU sizing: the slim 2816 student in bf16 with `empty_cache_every=1` keeps stead
 the low single-digit GB and runs a full pano frame in well under a second on a laptop RTX
 GPU; the full SAM3 (~3.3 GB checkpoint) needs roughly 3x the compute and memory.
 
+## Data (sample rosbag)
+
+A sample 360° rosbag (equirectangular panorama + Livox Mid-360 registered scans +
+state estimation, ROS 2 mcap) is published on Hugging Face:
+<https://huggingface.co/datasets/22guoh/glass-killer-bags>
+
+```bash
+pip install -U huggingface_hub
+hf download 22guoh/glass-killer-bags --repo-type dataset --include "office1/*" --local-dir .
+```
+
+Play it through the full pipeline with the autonomy stack (the launcher plays the bag and
+brings the stack up for you):
+
+```bash
+BAG=$(pwd)/office1 ./run_glass_killer_full.sh
+```
+
 ## Running
 
 ### Live (robot / bag playback)
