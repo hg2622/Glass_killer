@@ -47,9 +47,7 @@ import torch
 from PIL import Image as PILImage
 
 GLASS_KILLER_DIR = Path(__file__).resolve().parent
-# Depth-Anything-V2 install location; override with the DA2_DIR env var. Only needed when
-# DA2 features are ON (use_da2 / pinhole align) -- with --no-da2 this path is never touched.
-DA2_METRIC_DIR = Path(os.environ.get("DA2_DIR", "/home/all/Depth-Anything-V2")) / "metric_depth"
+DA2_METRIC_DIR = Path("/home/all/Depth-Anything-V2/metric_depth")
 
 for _p in (str(GLASS_KILLER_DIR), str(DA2_METRIC_DIR)):
     if _p not in sys.path:
@@ -59,9 +57,9 @@ _SAM3_PKG_DIR = str(GLASS_KILLER_DIR / "sam3")
 if _SAM3_PKG_DIR not in sys.path:
     sys.path.insert(0, _SAM3_PKG_DIR)
 
-_gfr = importlib.import_module("sam3_backbone")
-_gkd = importlib.import_module("ply_io")
-_dcf = importlib.import_module("prompt_cache")
+_gfr = importlib.import_module("glass_frame_ring")
+_gkd = importlib.import_module("glass_killer_deterministic")
+_dcf = importlib.import_module("debug_combined_frame")
 
 build_sam3 = _gfr.build_sam3
 build_da2 = _gfr.build_da2
@@ -2032,19 +2030,42 @@ def _extract_original_grid_seed_records(
     jump_dil_full: np.ndarray,
     big_idx: List[int] = None,
     big_masks_full: Dict[int, np.ndarray] = None,
+    skip_full_masks: bool = False,
 ) -> Tuple[List[Dict], Dict[int, np.ndarray]]:
     """Original outward-band/grid-winner seeds, with DA2 jump cells removed first.
     When big_idx (+big_masks_full) is given and --big-mask-seeds is on, BIG masks also emit their
     OWN outer-band grid seeds (same logic as small masks), tagged direct_bigs=[bi] so a big mask
-    with no small masks inside it still gets contact seeds."""
+    with no small masks inside it still gets contact seeds.
+    skip_full_masks (grid-ring mode only): NEVER resize small masks to full pano resolution --
+    the ring selector only needs the per-grid-cell coverage fraction, which is computed straight
+    from the encoder-resolution mask (INTER_AREA is scale-invariant). ~2ms instead of ~80ms for
+    dozens of masks; returns an EMPTY small_masks_full (callers needing the visuals pass False)."""
     ground_cell = max(1, int(args.grounding_cell_size))
     big_seeds_on = bool(big_idx) and bool(getattr(args, "big_mask_seeds", True))
+    _grid_ring0 = bool(getattr(args, "seed_grid_ring", False))
+    _cell_frac0 = float(getattr(args, "seed_cell_frac", 0.5))
+    _fast = bool(skip_full_masks) and _grid_ring0
+    _gh, _gw = (H + ground_cell - 1) // ground_cell, (W + ground_cell - 1) // ground_cell
 
     small_masks_full: Dict[int, np.ndarray] = {}
+    small_frac_lr: Dict[int, np.ndarray] = {}            # fast path: per-small grid coverage frac
     small_roi_union = np.zeros((H, W), dtype=bool)
+    _roi_cells = np.zeros((_gh, _gw), dtype=bool)        # fast path: grid-level ROI
 
     for raw_si in small_idx:
         raw_si = int(raw_si)
+        if _fast:
+            # coverage frac per grid cell, cheap two-step: NEAREST to 4x-grid (samples), then u8
+            # INTER_AREA down to grid (SIMD averaging of the 4x4 samples). Direct INTER_AREA on
+            # the encoder mask would be SLOWER than the full-res path (encoder res > pano res).
+            _s4 = cv2.resize(np.asarray(all_masks[raw_si], np.uint8) * np.uint8(255),
+                             (_gw * 4, _gh * 4), interpolation=cv2.INTER_NEAREST)
+            _fr = cv2.resize(_s4, (_gw, _gh), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            if float(_fr.sum()) * ground_cell * ground_cell < float(args.min_mask_area_px):
+                continue
+            small_frac_lr[raw_si] = _fr
+            _roi_cells |= _fr > 0.0
+            continue
         mask = cv2.resize(all_masks[raw_si].astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST).astype(bool)
         if int(mask.sum()) < int(args.min_mask_area_px):
             continue
@@ -2057,22 +2078,36 @@ def _extract_original_grid_seed_records(
             mb = cv2.resize(all_masks[int(bi)].astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST).astype(bool)
         return mb
 
-    roi_union = small_roi_union                          # big-mask footprints must be inside the winner ROI too
-    if big_seeds_on:
-        roi_union = small_roi_union.copy()
-        for bi in [int(x) for x in big_idx]:
+    if _fast:
+        # grid-level ROI: mask cells (+ bigs) grown by ONE cell ~= the pixel dilate(ground_cell)
+        for bi in ([int(x) for x in big_idx] if big_seeds_on else []):
             mb = _big_mask_full(bi)
-            if mb is not None and mb.shape == roi_union.shape:
-                roi_union |= mb
-
-    if roi_union.any():
-        roi = cv2.dilate(
-            roi_union.astype(np.uint8),
-            make_disk_kernel(max(ground_cell, 1)),
-            iterations=1,
-        ).astype(bool)
+            if mb is not None:
+                # any-occupancy at grid level: dilate-by-cell then NEAREST (cheap) -- exact "cell
+                # touches mask" is not needed for the ROI, which is dilated by a full cell anyway
+                _roi_cells |= cv2.resize(mb.astype(np.uint8), (_gw, _gh),
+                                         interpolation=cv2.INTER_NEAREST).astype(bool)
+        if _roi_cells.any():
+            _roi_cells = cv2.dilate(_roi_cells.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            roi = np.repeat(np.repeat(_roi_cells, ground_cell, axis=0), ground_cell, axis=1)[:H, :W]
+        else:
+            roi = np.ones((H, W), dtype=bool)
     else:
-        roi = np.ones((H, W), dtype=bool)
+        roi_union = small_roi_union                      # big-mask footprints must be inside the winner ROI too
+        if big_seeds_on:
+            roi_union = small_roi_union.copy()
+            for bi in [int(x) for x in big_idx]:
+                mb = _big_mask_full(bi)
+                if mb is not None and mb.shape == roi_union.shape:
+                    roi_union |= mb
+        if roi_union.any():
+            roi = cv2.dilate(
+                roi_union.astype(np.uint8),
+                make_disk_kernel(max(ground_cell, 1)),
+                iterations=1,
+            ).astype(bool)
+        else:
+            roi = np.ones((H, W), dtype=bool)
 
     xyz_lr, uv_lr, range_lr, valid_lr = _build_lowres_winner_xyz_from_pano_projection(
         ui, vi, rr, hh, pc_xyz, roi, H, W, ground_cell
@@ -2109,7 +2144,14 @@ def _extract_original_grid_seed_records(
             # a cell counts as MASK only if >= _cell_frac covered (INTER_AREA gives the coverage frac);
             # partial edge cells fall BELOW that, so the 1-cell ring lands ON the true mask edge (clings)
             # instead of one cell out. Ring = grid-dilate(mask cells, _ring_n) minus the mask cells.
-            frac_lr = cv2.resize(mask_full.astype(np.float32), (_ghw[1], _ghw[0]), interpolation=cv2.INTER_AREA)
+            if _fast:
+                # cheap two-step frac (see the small-mask fast path): ~4x faster than f32 INTER_AREA
+                _s4 = cv2.resize(mask_full.astype(np.uint8) * np.uint8(255),
+                                 (_ghw[1] * 4, _ghw[0] * 4), interpolation=cv2.INTER_NEAREST)
+                frac_lr = cv2.resize(_s4, (_ghw[1], _ghw[0]),
+                                     interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            else:
+                frac_lr = cv2.resize(mask_full.astype(np.float32), (_ghw[1], _ghw[0]), interpolation=cv2.INTER_AREA)
             m_lr = frac_lr >= _cell_frac
             ring = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool) & (~m_lr)
             return ring & valid_lr & (~jump_far_lr)
@@ -2117,16 +2159,52 @@ def _extract_original_grid_seed_records(
                 & (~mask_full) & (~jump_far_px))
         return _block_any_mask(band, ground_cell) & valid_lr & (~jump_far_lr)
 
+    def _sel_cells_from_frac(frac_lr):
+        # fast path: identical ring rule, frac computed straight from the encoder-res mask
+        m_lr = frac_lr >= _cell_frac
+        ring = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool) & (~m_lr)
+        return ring & valid_lr & (~jump_far_lr)
+
     # One winning seed per grid cell. If multiple masks choose same cell, keep closer point.
     surviving_cells: Dict[Tuple[int, int], Dict] = {}
+
+    if _fast:
+        # VECTORIZED cell-winner assembly: all cells share ONE physical point (the grid winner),
+        # so "nearer point wins" is a no-op across masks -- the record is fully determined by
+        # (cell, list of selecting masks, first selecting mask). Build all three with numpy.
+        _sels, _who = [], []
+        for color_i, raw_si in enumerate(small_idx):
+            _fr = small_frac_lr.get(int(raw_si))
+            if _fr is None:
+                continue
+            _sl = _sel_cells_from_frac(_fr)
+            if _sl.any():
+                _sels.append(_sl); _who.append((int(color_i), int(raw_si)))
+        if _sels:
+            _S = np.stack(_sels)                       # (n_masks, gh, gw)
+            _rs, _cs = np.nonzero(_S.any(axis=0))
+            _cols = _S[:, _rs, _cs]                    # (n_masks, n_cells)
+            for _j in range(len(_rs)):
+                _sel_ms = np.nonzero(_cols[:, _j])[0]
+                _ci, _si = _who[int(_sel_ms[0])]
+                cb = MASK_COLORS_BGR[_ci % len(MASK_COLORS_BGR)]
+                _rc, _cc = int(_rs[_j]), int(_cs[_j])
+                surviving_cells[(_rc, _cc)] = {
+                    "pt": xyz_lr[_rc, _cc].astype(np.float32),
+                    "range": float(range_lr[_rc, _cc]),
+                    "color": np.array([cb[2], cb[1], cb[0]], dtype=np.uint8),
+                    "mask_idx": _si, "color_i": _ci, "rc": (_rc, _cc),
+                    "uv": uv_lr[_rc, _cc].astype(np.int32),
+                    "mask_idxs": [_who[int(k)][1] for k in _sel_ms],
+                }
+        small_idx = []                                 # skip the classic per-mask loop below
 
     for color_i, raw_si in enumerate(small_idx):
         raw_si = int(raw_si)
         mask = small_masks_full.get(raw_si)
         if mask is None or not mask.any():
             continue
-
-        selected = _sel_cells(mask)                          # grid-ring or pixel-band (see _sel_cells)
+        selected = _sel_cells(mask)                      # grid-ring or pixel-band (see _sel_cells)
         if not selected.any():
             continue
 
@@ -2799,23 +2877,34 @@ def _assign_big_owners_to_seeds(
     big_masks_b = {int(bi): _largest_connected_component(np.asarray(all_masks[int(bi)], bool))
                    for bi in big_idx if int(bi) < len(all_masks)}
 
+    # DECIMATED ownership (speed): coverage FRACTIONS are scale-invariant, so the per-(small,big)
+    # overlap is computed on ::ds decimated grids -- ~ds^2 less work for the same verdicts (a mask
+    # with fewer than ~64 decimated pixels falls back to full res so tiny masks stay exact).
+    _ds = max(1, int(os.environ.get("GK_ASSIGN_DS", "4")))
+    big_masks_d = {bi: m[::_ds, ::_ds] for bi, m in big_masks_b.items()} if _ds > 1 else big_masks_b
+
     # For each small mask, ALL big masks covering it >= frac (highest cover first).
     small_to_bigs: Dict[int, List[int]] = {}
     for si in [int(x) for x in small_idx]:
         m_small = np.asarray(all_masks[si], bool) if si < len(all_masks) else None
         if m_small is None:
             continue
-        ys, xs = np.where(m_small)                 # the small mask's own pixels, found ONCE
+        _sd = m_small[::_ds, ::_ds] if _ds > 1 else m_small
+        if _ds > 1 and int(_sd.sum()) >= 64:
+            ys, xs = np.nonzero(_sd)               # decimated pixels of the small mask
+            _use_big = big_masks_d
+        else:
+            ys, xs = np.nonzero(m_small)           # tiny mask -> exact full-res path
+            _use_big = big_masks_b
         a_small = int(ys.size)
         if a_small <= 0:
             continue
         cands = []
         for bi in [int(x) for x in big_idx]:
-            m_big = big_masks_b.get(int(bi))
-            if m_big is None or m_big.shape != m_small.shape:
+            m_big = _use_big.get(int(bi))
+            if m_big is None or ys.size == 0 or ys.max() >= m_big.shape[0] or xs.max() >= m_big.shape[1]:
                 continue
-            # Fraction of the SMALL mask INSIDE the big -- index the big at the small's pixels only
-            # (O(a_small)) instead of a full-image logical_and+sum (O(H*W)) per (small,big) pair.
+            # Fraction of the SMALL mask INSIDE the big -- index the big at the small's pixels only.
             cover = float(int(m_big[ys, xs].sum())) / a_small
             if cover >= frac:
                 cands.append((cover, float(big_areas.get(bi, 1e18)), int(bi)))
@@ -6222,6 +6311,10 @@ class _PlaneTracker:
         self.green_evict_margin = float(getattr(args, "track_green_evict_margin_m", 0.5))
         # ...and only fires after this many CONSECUTIVE in-range violations (one SAM miss can't kill).
         self.green_evict_persist = int(getattr(args, "track_green_evict_persist", 1))
+        # ELEVATED-PLANE exemption for the green-floor trim: green under a plane only counts against
+        # it when the plane's bottom edge is within this clearance of the green cells' floor height.
+        # <= 0 DISABLES the exemption: green cells cut the whole vertical column regardless of height.
+        self.green_min_clear = float(getattr(args, "track_green_min_clear_m", 0.0))
         # Tug-of-war credit floor scales with track strength: a track can bank up to
         # -min(survivals, green_credit_cap) of detection credit, so veteran walls tug deeper.
         self.green_credit_cap = int(getattr(args, "track_green_credit_cap", 6))
@@ -6307,11 +6400,24 @@ class _PlaneTracker:
         self.tug_max = int(getattr(args, "track_tug_max", 3))
         self.tug_floor = {}         # fine (i,j) -> floor tug, clamped [0, tug_max]
         self.tug_seed = {}          # fine (i,j) -> seed/plane tug, clamped [0, tug_max]
+        # FRESHNESS ledger (2026-08-21): the green cut must judge CURRENT evidence, not history.
+        # Per-cell tug-frame index of the LAST seed / LAST floor arrival; the green-floor trim only
+        # cuts where floor keeps arriving while seeds have stopped (floor fresher by >= margin).
+        self.seed_last = {}         # fine (i,j) -> tug-frame of last seed arrival (ANY height)
+        self.seed_low_last = {}     # fine (i,j) -> tug-frame of last LOW seed (near the cell's floor);
+        #                             only LOW seeds defend a column against the green-floor cut --
+        #                             top-only evidence + fresh floor at the bottom -> cut anyway
+        self.floor_last = {}        # fine (i,j) -> tug-frame of last floor arrival
+        self._tug_frame = 0         # increments once per tug update
+        self.green_fresh_margin = int(getattr(args, "track_green_fresh_margin", 3))
+        self.green_low_seed_tol = float(getattr(args, "track_green_low_seed_tol_m", 0.3))
         self.floor_h = {}           # fine (i,j) -> latest floor height (world gk) for green_w z
         # A floor point directly UNDER a seed that sits within seed_floor_vtol ABOVE it is the GLASS's own
         # base near the ground (floor seen through/beside the glass) -- NOT walkable floor. Such a cell is
         # kept SEED (not floored), so a low glass whose base is ~0.5m up still solves for a plane.
         self.seed_floor_vtol = float(getattr(args, "track_seed_floor_vtol", 0.5))
+        # a seed may DECREMENT floor at its cell only when it sits within this of the floor height
+        self.seed_evict_floor_tol = float(getattr(args, "track_seed_evict_floor_tol", 0.1))
         self._frame_seed_cells_fine = set()               # fine cells with fresh seeds THIS frame
         self._frame_seed_h_fine = {}                       # fine cell -> lowest seed height this frame
         self.path = []                                    # robot trace: (ground_a, ground_b, height) per frame
@@ -6887,6 +6993,7 @@ class _PlaneTracker:
             # side ALWAYS accumulates so the glass/seed region is still tracked. seed_dilate=0 -> a seed
             # marks a SINGLE grid cell (no surrounding spill).
             mk = self.map_cell_m; gk = 3 - gi - gj
+            self._tug_frame += 1
             if self.floor_check and floor_world is not None:
                 Ft = np.asarray(floor_world, np.float64).reshape(-1, 3)
                 if Ft.shape[0]:                             # FLOOR +1 (per-frame arrival, not per point)
@@ -6904,6 +7011,7 @@ class _PlaneTracker:
                     for c in seen:                         # floor evidence: floor +1, seed -1 (both clamped)
                         self.tug_floor[c] = min(self.tug_max, self.tug_floor.get(c, 0) + 1)
                         self.tug_seed[c] = max(0, self.tug_seed.get(c, 0) - 1)
+                        self.floor_last[c] = self._tug_frame
                         self.obst_cells.discard(c)         # fresh floor clears an obstacle mark
             # SEED +1 where fresh seeds arrived OR a placed plane crossed. seed_dilate=0 -> SINGLE grid
             # cell (no spill); >0 grows that many rings.
@@ -6917,8 +7025,22 @@ class _PlaneTracker:
                 seed_inc = grown
             for c in seed_inc:                             # seed/plane evidence: seed +1 (clamped)
                 self.tug_seed[c] = min(self.tug_max, self.tug_seed.get(c, 0) + 1)
-                if self.floor_check:                       # only tug floor DOWN when floor is tracked
-                    self.tug_floor[c] = max(0, self.tug_floor.get(c, 0) - 1)
+                self.seed_last[c] = self._tug_frame
+                _lz = self._frame_seed_h_fine.get(c)       # lowest REAL seed in this cell this frame
+                _lf = self.floor_h.get(c)
+                if _lz is not None and (_lf is None or (_lz - _lf) <= self.green_low_seed_tol):
+                    self.seed_low_last[c] = self._tug_frame   # bottom evidence: defends vs floor cut
+                # (2026-08-21) only a seed ON the floor may evict floor: the cell's lowest seed this
+                # frame must sit within seed_evict_floor_tol (0.1m) of the cell's known floor height.
+                # An ELEVATED seed (window band above ground) NEVER decrements floor -- it still
+                # counts as glass evidence and still makes planes; it just is not testimony that the
+                # ground below is blocked.
+                if self.floor_check:
+                    _sz = self._frame_seed_h_fine.get(c)
+                    _fz = self.floor_h.get(c)
+                    if (_sz is not None and _fz is not None
+                            and abs(_sz - _fz) <= self.seed_evict_floor_tol):
+                        self.tug_floor[c] = max(0, self.tug_floor.get(c, 0) - 1)
                 self.obst_cells.discard(c)                 # a GLASS/plane cell is NEVER an obstacle
             if obst_world is not None and len(obst_world):
                 # REGISTERED obstacle points (world/map frame, e.g. /terrain_map) -- world-consistent.
@@ -7342,8 +7464,17 @@ class _PlaneTracker:
             #  * once spill > spill_tug_start (10%): spill ROSE vs the last check -> +1;
             #    spill FELL -> -1. Counter clamped at MIN 0. Reaching spill_persist -> evict.
             cov_ok = (1.0 - spill) >= self.spill_cov_min
-            if (self.reproject_evict and self.spill_evict and not tp.fixed and cov_ok
-                    and nvis >= self.spill_min_vis
+            # record WHY a plane is not judged this frame (drives the debug panel label).
+            # NOTE (2026-08-21): FIXED status does NOT exempt a plane from spill, and there is no
+            # minimum-visible-samples gate -- only nvis==0 skips (spill is undefined with zero
+            # visible samples; judging would read as a false-perfect 0% spill).
+            _why = ("novis" if nvis == 0 else
+                    "cov" if not cov_ok else
+                    "far" if cur_dist > self.spill_dist_max else
+                    "move" if moved < self.spill_check_move_m else "")
+            self._spill_debug[tp.pid]["judged"] = (_why == "")
+            self._spill_debug[tp.pid]["skip_why"] = _why
+            if (self.reproject_evict and self.spill_evict and nvis > 0 and cov_ok
                     and cur_dist <= self.spill_dist_max
                     and moved >= self.spill_check_move_m):
                 tp.last_check_apex = np.asarray(apex_w, np.float64).copy()   # this check consumes the move
@@ -7432,7 +7563,7 @@ class _PlaneTracker:
                             "v1": (None if tp.v1 is None else round(float(tp.v1), 2)),
                             "fixed": bool(tp.fixed), "hits": int(tp.spill_hits),
                             "spill_max": round(float(tp.last_spill), 4),
-                            "cov_ok": bool(spill <= 0.5),
+                            "cov_ok": bool((1.0 - spill) >= self.spill_cov_min),
                             "sweep": sweep_info if self.sweep_evict else None,
                             "sweep_state": int(getattr(tp, "sweep_state", 0)),
                             "evicted": bool(removed)}) + "\n")
@@ -7504,6 +7635,8 @@ class _PlaneTracker:
                     lc = {(int(np.floor((a2[0] + t * seg2[0]) / mk)),
                            int(np.floor((a2[1] + t * seg2[1]) / mk)))
                           for t in np.linspace(0.0, 1.0, ncs)}
+                    lc -= self.obst_cells        # (2026-08-21) plane parts standing ON an obstacle are
+                    #                              not "the part": excluded from the judged line entirely
                     ng = lc & green_cells
                     enough = len(ng) >= 2; frac = len(ng) / max(1, len(lc))
                     gh = [self.floor_h[c] for c in ng if c in self.floor_h]
@@ -7699,8 +7832,24 @@ class _PlaneTracker:
                 out.append(tp); continue
             n = max(2, int(np.ceil(L / (mk * 0.5))) + 1)      # sample at the FINE (green) grid resolution
             ts = np.linspace(0.0, 1.0, n)
-            grn = np.array([(int(np.floor((op0[gi] + t * seg[gi]) / mk)),
-                             int(np.floor((op0[gj] + t * seg[gj]) / mk))) in green_cells for t in ts], bool)
+            cs = [(int(np.floor((op0[gi] + t * seg[gi]) / mk)),
+                   int(np.floor((op0[gj] + t * seg[gj]) / mk))) for t in ts]
+            # FRESHNESS gate: judge CURRENT evidence, not history. A green cell only cuts when floor
+            # is still ARRIVING there while seeds have STOPPED (floor fresher by >= margin frames).
+            # Seeds still landing -> the glass is still being observed -> no cut, whatever the
+            # accumulated tug says. Neither arriving (robot left) -> no cut either.
+            _fm = self.green_fresh_margin
+            grn = np.array([(c in green_cells and
+                             self.floor_last.get(c, -1) - self.seed_low_last.get(c, -(1 << 30)) >= _fm)
+                            for c in cs], bool)
+            if grn.any() and tp.v0 is not None and self.green_min_clear > 0.0:
+                # ELEVATED-PLANE exemption (OFF when green_min_clear <= 0): green floor only
+                # contradicts a plane whose bottom REACHES it; a plane hanging above the green
+                # cells' floor by more than the clearance keeps its column. Disabled -> a green
+                # cell cuts the WHOLE vertical column regardless of the plane's bottom height.
+                _fz = [self.floor_h[c] for c, g in zip(cs, grn.tolist()) if g and c in self.floor_h]
+                if _fz and (float(tp.v0) - float(np.median(_fz))) > self.green_min_clear:
+                    grn[:] = False
             if not grn.any():
                 out.append(tp); continue
             runs = []; i = 0                                   # contiguous NON-green [t_a, t_b] spans
@@ -9719,12 +9868,26 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
         _floor_bins = _build_floor_bins(floor_xyz, seed_arr, floor_touch_R, floor_seed_clear_m)
     _tadd("floor_setup", _t_floorsetup)                  # per-mask floor seed-clear + bin build (untimed before)
 
+    # SUPPORT tree (2026-08-21): bottom-edge samples with a SEED nearby (top-down) are SUPPORTED
+    # parts of the plane -- they are excluded from floor counting entirely; only the unsupported
+    # portion of the width can accumulate floor percentage. (Obstacle support is already handled
+    # upstream: floor points beneath occupancy never enter _floor_bins.)
+    _floor_support_r = float(getattr(args, "clench_floor_support_r_m", 0.15))
+    _sup_tree = None
+    if seed_arr.shape[0] and _floor_support_r > 1e-6:
+        try:
+            from scipy.spatial import cKDTree as _cKD
+            _sup_tree = _cKD(seed_arr[:, [0, 2]])
+        except Exception:
+            _sup_tree = None
+
     def _floor_touch(corners):
         """(touch_frac, min_gap_m) along the plane's WIDTH footprint (bottom-edge X,Z segment). A column
         'touches' iff a floor point lies within floor_touch_R (EXACT top-down distance) of it -- a small
-        radius therefore preserves a thin window's floor gap. min_gap_m = the smallest vertical distance
-        between the plane and the floor over touching columns (np.inf if nothing touches) -- used to skip
-        the gate for a plane sitting high above the ground."""
+        radius therefore preserves a thin window's floor gap. Columns SUPPORTED by a seed (within
+        clench_floor_support_r_m top-down) never count as floor-touching. min_gap_m = the smallest
+        vertical distance between the plane and the floor over touching columns (np.inf if nothing
+        touches) -- used to skip the gate for a plane sitting high above the ground."""
         if corners is None or not _floor_bins:
             return 0.0, float("inf"), 0
         C = np.asarray(corners, np.float64)                       # [LT, RT, RB, LB]
@@ -9738,7 +9901,13 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
         gz = np.floor(zs / floor_touch_R).astype(np.int64)
         R2 = floor_touch_R * floor_touch_R
         touched = 0; min_gap = float("inf"); touch_pts = set()
+        _sup = None
+        if _sup_tree is not None:
+            _d, _ = _sup_tree.query(np.stack([xs, zs], axis=1), k=1)
+            _sup = np.asarray(_d) <= _floor_support_r
         for n in range(len(ts)):
+            if _sup is not None and _sup[n]:
+                continue                                          # SUPPORTED part: never floor-touch
             a, b = int(gx[n]), int(gz[n]); sx, sz = float(xs[n]), float(zs[n])
             best_d2 = float("inf"); best_fy = None; best_pid = None
             for da in (-1, 0, 1):
@@ -14856,7 +15025,7 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 
     ap.add_argument("--habitat-dir", required=True)
-    ap.add_argument("--out-dir", default="glass_killer_out")
+    ap.add_argument("--out-dir", default="glass_killer_pipeline_out")
     ap.add_argument("--max-samples", type=int, default=10)
     ap.add_argument("--frame-stride", type=int, default=1,
                     help="Process every Nth frame (0, N, 2N, ...); applied before --max-samples")

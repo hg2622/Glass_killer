@@ -77,7 +77,7 @@ def _quat_to_R(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
 
 # Reuse the newest batch pipeline (clench vertical-rectangle algorithm,
 # decision=BIGMASK_VERTICAL_SEED_OVERLAP): importing it sets up sys.path, loads the
-# sam3_backbone / ply_io / prompt_cache helpers, and
+# glass_frame_ring / glass_killer_deterministic / debug_combined_frame helpers, and
 # exposes every function we need. main() only runs under __main__, so import is
 # side-effect-safe here. This node runs the algorithm live and PUBLISHES results;
 # it never writes any PNG/PLY to disk.
@@ -317,6 +317,11 @@ class GlassKillerNode(Node):
         # intensity = height above ground, so its points are world-consistent (they do NOT move with the
         # camera). We take only the obstacle points (intensity >= thresh); floor stays SAM3.
         self.use_terrain_floor = bool(self.declare_parameter("use_terrain_floor", False).value)
+        # terrain points at <= this height above ground count as FLOOR (only with use_terrain_floor)
+        self.terrain_floor_thresh = float(self.declare_parameter("terrain_floor_thresh", 0.1).value)
+        # lateral band (m) around every TRACKED plane segment cleared of terrain-floor evidence
+        # (ground under/through the glass must not green-trim the plane standing on it)
+        self.terrain_floor_plane_clear_m = float(self.declare_parameter("terrain_floor_plane_clear_m", 0.6).value)
         self.use_terrain_obstacle = bool(self.declare_parameter("use_terrain_obstacle", True).value)
         self.terrain_obstacle_thresh = float(self.declare_parameter("terrain_obstacle_thresh", 0.2).value)
         self._latest_terrain = None                    # (xyz map-frame, intensity)
@@ -494,6 +499,13 @@ class GlassKillerNode(Node):
         self.args.track_spill_cov_min = float(self.declare_parameter("spill_cov_min", 0.6).value)
         self.args.track_spill_tug_start = float(self.declare_parameter("spill_tug_start", 0.10).value)
         self.args.track_spill_base_n = int(self.declare_parameter("spill_base_n", 3).value)
+        # radius (m, top-down) within which a SEED discards floor evidence (0 = no veto)
+        self.args.clench_floor_seed_clear_m = float(self.declare_parameter("floor_seed_clear_m", 0.25).value)
+        # candidate rejected when >= this frac of its width touches accumulated floor
+        self.args.clench_floor_touch_reject_frac = float(self.declare_parameter("floor_reject_frac", 0.10).value)
+        # shave this many pixels off the SAM3 floor-mask boundary before sampling LiDAR (0 = raw mask);
+        # counters mask bleed onto the glass base / floor reflections becoming floor evidence
+        self.args.floor_mask_erode_px = int(self.declare_parameter("floor_mask_erode_px", 3).value)
         # judged spill >= this frac -> DIRECT evict (before baseline calibration / tug)
         self.args.track_spill_hard_frac = float(self.declare_parameter("spill_hard_frac", 0.33).value)
         self.args.track_spill_baseline_min_m = float(self.declare_parameter("spill_baseline_min_m", 0.4).value)
@@ -540,6 +552,7 @@ class GlassKillerNode(Node):
         if self.save_reproject_panel:
             os.makedirs(self.reproject_panel_dir, exist_ok=True)
         self._plane_tracker = bsp._PlaneTracker(self.args)
+        self._evict_ghosts = []          # [(expiry_ts, patch_xyz)] BLACK ghosts of evicted planes
         # FINAL / OVERVIEW map: a SECOND, independent plane accumulator fed the same detections as the
         # current map, but with a LOOSER (smaller) spill-eviction radius -> distant planes are never
         # spill-pruned, so driving around builds up a stable overall plane map. Published on its own
@@ -830,6 +843,8 @@ class GlassKillerNode(Node):
         if target <= 0.0:
             return (buf[-1][1], buf[-1][2])
         best = min(buf, key=lambda e: abs(e[0] - target))
+        self._pose_match_gap = abs(best[0] - target)   # |matched pose stamp - cloud stamp| (s)
+        self._pose_feed_lag = target - buf[-1][0]      # cloud stamp beyond NEWEST pose (>0 = feed stuck)
         return (best[1], best[2])
 
     def _tick(self):
@@ -859,6 +874,21 @@ class GlassKillerNode(Node):
         # so inference latency (jitter from a co-running pipeline) can't drift the placement. Used for
         # every world transform below instead of re-fetching the ever-newer "latest" pose.
         self._frame_pose = self._pose_at(cloud_msg.header.stamp)
+        # STALE-POSE / SYNC alarms: a stuck pose feed or an image far from the cloud stamp rotates
+        # the whole solve into the map (planes appear where the robot USED to be / at a slanted yaw).
+        _gap = float(getattr(self, "_pose_match_gap", 0.0))
+        _lag = float(getattr(self, "_pose_feed_lag", 0.0))
+        if _gap > 0.15:
+            self.get_logger().warn(
+                f"[pose] STALE: nearest buffered pose is {_gap:.2f}s from the cloud stamp "
+                f"(pose feed {'STUCK, ' + format(_lag, '.2f') + 's behind' if _lag > 0.15 else 'ok'}) "
+                f"-- placement rotated by whatever the robot moved in that time")
+        _img_t = float(image_msg.header.stamp.sec) + float(image_msg.header.stamp.nanosec) * 1e-9
+        _cld_t = float(cloud_msg.header.stamp.sec) + float(cloud_msg.header.stamp.nanosec) * 1e-9
+        if _img_t > 0.0 and _cld_t > 0.0 and abs(_img_t - _cld_t) > 0.15:
+            self.get_logger().warn(
+                f"[sync] image-cloud stamp gap {_img_t - _cld_t:+.2f}s -- while yawing, the mask and "
+                f"the LiDAR stack disagree by that much rotation (slanted planes)")
         t_start = time.perf_counter()
         _e3 = np.empty((0, 3), np.float32)
         _e3u = np.empty((0, 3), np.uint8)
@@ -1038,10 +1068,16 @@ class GlassKillerNode(Node):
         _pt("rays")
 
         # Small-mask grid seeds, then assign each seed to its big-mask owner (coverage).
+        # skip_full_masks: the full-res small-mask resizes are ONLY needed by the overlay
+        # publisher and the debug savers -- when neither is active, seed extraction runs
+        # entirely at grid resolution (encoder-res masks -> INTER_AREA coverage fractions).
+        _need_full_small = bool(self.publish_overlays or self.debug_save
+                                or self._save_q is not None or self.keysave_full)
         seed_records, small_masks_full = bsp._extract_original_grid_seed_records(
             small_idx=small_idx, all_masks=all_masks, H=H_orig, W=W_orig,
             ui=ui, vi=vi, rr=rr, hh=hh, pc_xyz=pc_xyz, args=a, jump_dil_full=jump_dil_full,
-            big_idx=big_idx, big_masks_full=big_masks_full)
+            big_idx=big_idx, big_masks_full=big_masks_full,
+            skip_full_masks=not _need_full_small)
         _pt("seed_extract")
         if self.publish_overlays:
             self._publish_small_mask_overlay(cloud_msg.header, bgr, small_idx, small_masks_full)
@@ -1156,9 +1192,54 @@ class GlassKillerNode(Node):
         # map -> query the accumulated floor near the camera (cam frame). That is what the gate rejects
         # floor-lying planes against. None when the floor gate is off (gate then never rejects).
         floor_gate_xyz = None
-        self._sam_floor_cam = None                     # this frame's SAM3 floor points (cam frame)
+        self._sam_floor_cam = None                     # this frame's floor points (cam frame)
         _floor_full = None                             # this frame's 2D floor mask (for the edge-only seed-clear)
-        if self._floor_feats is not None:
+        _floor_xyz = None
+        if self.use_terrain_floor and self._frame_pose is not None:
+            # FLOOR evidence from the autonomy stack's REGISTERED /terrain_map instead of the SAM3
+            # floor decode (saves the 2nd decode, ~0.19s/frame). Terrain intensity = height above
+            # ground; points at <= terrain_floor_thresh are ground. Terrain is MAP-frame ->
+            # transform to cam so the existing accumulate/query path is unchanged.
+            with self._lock:
+                _terr = self._latest_terrain
+            _floor_xyz = np.empty((0, 3), np.float32)
+            if _terr is not None:
+                _txyz, _tint = _terr
+                _fw = _txyz[_tint <= self.terrain_floor_thresh]
+                if len(_fw) > 30000:                    # cap: projection+dilate cost, floor is dense anyway
+                    _fw = _fw[::int(np.ceil(len(_fw) / 30000.0))]
+                # DISCOUNT floor AT obstacle positions: terrain marks ground right under the glass
+                # line AND through-glass outdoor ground hugging it (LiDAR penetrates) -- floor
+                # evidence there green-trims the very plane that stands on it. Clear a lateral
+                # band around every tracked plane segment. (SAM floor never had this problem:
+                # its semantic mask stops at the glass.)
+                _clear = float(self.terrain_floor_plane_clear_m)
+                if _clear > 0.0 and len(_fw) and self._plane_tracker is not None:
+                    _P2 = _fw[:, :2]
+                    _keep = np.ones(len(_fw), bool)
+                    for _tp in self._plane_tracker.planes:
+                        _a = np.asarray(_tp.p0[:2], np.float64); _b = np.asarray(_tp.p1[:2], np.float64)
+                        _ab = _b - _a; _L2 = float(_ab @ _ab)
+                        if _L2 < 1e-9:
+                            continue
+                        _t = np.clip(((_P2 - _a) @ _ab) / _L2, 0.0, 1.0)
+                        _d2 = ((_P2 - (_a + _t[:, None] * _ab)) ** 2).sum(axis=1)
+                        _keep &= _d2 > _clear * _clear
+                    _fw = _fw[_keep]
+                if len(_fw):
+                    _floor_xyz = bsp._world_to_cam(np.asarray(_fw, np.float64),
+                                                   self._frame_pose).astype(np.float32)
+            # 2D floor mask (edge-only seed-clear): project the cam-frame floor points into the pano
+            if len(_floor_xyz):
+                _fu, _fv, _fr = bsp._cam_pts_to_pano_uv(_floor_xyz.astype(np.float64), W_orig, H_orig,
+                                                        pixel_offset=float(a.pano_pixel_offset))
+                _fu = np.round(_fu).astype(int) % W_orig
+                _fv = np.clip(np.round(_fv).astype(int), 0, H_orig - 1)
+                _floor_full = np.zeros((H_orig, W_orig), dtype=bool)
+                _floor_full[_fv, _fu] = True
+                _floor_full = cv2.dilate(_floor_full.astype(np.uint8),
+                                         np.ones((9, 9), np.uint8)).astype(bool)
+        elif self._floor_feats is not None:
             self._sam3_running = True
             try:
                 # Reuse the already-encoded image state -> only the cheap grounding head runs (no re-encode).
@@ -1170,17 +1251,22 @@ class GlassKillerNode(Node):
             for _fm in (_fmasks or []):
                 _floor_full |= cv2.resize(_fm.astype(np.uint8), (W_orig, H_orig),
                                           interpolation=cv2.INTER_NEAREST).astype(bool)
+            _fe = int(getattr(a, "floor_mask_erode_px", 0))
+            if _fe > 0 and _floor_full.any():   # shave mask boundary: glass-base bleed is not floor
+                _floor_full = cv2.erode(_floor_full.astype(np.uint8),
+                                        np.ones((2 * _fe + 1, 2 * _fe + 1), np.uint8)).astype(bool)
             _floor_xyz = np.empty((0, 3), np.float32)
             if _floor_full.any() and len(pc_xyz):
                 _fsel = _floor_full[np.clip(vi, 0, H_orig - 1), np.clip(ui, 0, W_orig - 1)]
                 _floor_xyz = pc_xyz[_fsel].astype(np.float32)
+        if _floor_xyz is not None:
             _fpose = self._frame_pose
             self._plane_tracker.accumulate_floor(_floor_xyz, _fpose)
             if self.enable_final_map:                 # overview map keeps its own floor accumulation
                 self._final_tracker.accumulate_floor(_floor_xyz, _fpose)
             floor_gate_xyz = self._plane_tracker.floor_points_near_camera_cam(
                 _fpose, float(getattr(a, "floor_accum_query_radius_m", 8.0)))
-            self._sam_floor_cam = _floor_xyz               # THIS frame's SAM3 floor points (cam frame)
+            self._sam_floor_cam = _floor_xyz               # THIS frame's floor points (cam frame)
         _pt("floor")
         _t_clench = time.perf_counter()
         clench_by_mask, _, horiz_by_mask, clench_timings = bsp._compute_all_clench(
@@ -1223,7 +1309,10 @@ class GlassKillerNode(Node):
         self._save_counter += 1
         scene_sub = pc_xyz
         if scene_sub.shape[0] > 60000:
-            scene_sub = scene_sub[np.random.default_rng(0).choice(scene_sub.shape[0], 60000, replace=False)]
+            # stride subsample (was rng.choice without replacement: ~25ms on a 500k cloud, every
+            # frame, for a debug buffer that is usually never dumped)
+            _st = int(np.ceil(scene_sub.shape[0] / 60000.0))
+            scene_sub = scene_sub[::_st]
         item = {
             "fid": fid, "bgr": bgr, "depth_da2": depth_da2, "jump_dil_full": jump_dil_full,
             "ui": ui, "vi": vi, "rr": rr, "pc_xyz": pc_xyz, "scene_sub": scene_sub.astype(np.float32),
@@ -1269,6 +1358,13 @@ class GlassKillerNode(Node):
                 _glass_mask = np.zeros((H_orig, W_orig), bool)
                 for _mk in (big_masks_full or {}).values():
                     _glass_mask |= np.asarray(_mk, bool)
+            # snapshot geometry+color so an evicted pid can be described (bearing/range/color)
+            _pre_geo = {int(tp.pid): (np.asarray(tp.p0, np.float64).copy(),
+                                      np.asarray(tp.p1, np.float64).copy(),
+                                      tuple(int(c) for c in tp.color),
+                                      float(tp.v0) if tp.v0 is not None else 0.0,
+                                      float(tp.v1) if tp.v1 is not None else 2.0)
+                        for tp in self._plane_tracker.planes}
             try:
                 tracker_logs = self._plane_tracker.update_from_frame(
                     clench_by_mask, seed_records, pose_tuple, mask_ray_records=mask_ray_records,
@@ -1276,6 +1372,31 @@ class GlassKillerNode(Node):
                     obst_world=obst_world, glass_mask=_glass_mask,
                     img_wh=(W_orig, H_orig), pano_offset=float(a.pano_pixel_offset))
                 item["tracker_logs"] = list(tracker_logs or [])   # per-frame compete/prune lines -> txt
+                # make EVICTIONS obvious: every PRUNE / SPILL event goes loudly to the console,
+                # tagged with WHERE (bearing vs robot facing + range) and WHICH (track color)
+                import re as _re
+                def _whereis(_ln):
+                    _m = _re.search(r"PRUNE #(\d+)|#(\d+)", _ln)
+                    _pid = int(_m.group(1) or _m.group(2)) if _m else -1
+                    if _pid not in _pre_geo or pose_tuple is None:
+                        return ""
+                    _q0, _q1, _col = _pre_geo[_pid][:3]
+                    _c = 0.5 * (_q0 + _q1)
+                    _Rb, _T = pose_tuple
+                    _v = _c[:2] - np.asarray(_T[:2], np.float64)
+                    _rng = float(np.linalg.norm(_v))
+                    _fwd = (_Rb @ np.array([1.0, 0.0, 0.0]))[:2]
+                    _ang = float(np.degrees(np.arctan2(_fwd[0]*_v[1]-_fwd[1]*_v[0], _fwd @ _v)))
+                    _side = "left" if _ang > 0 else "right"
+                    _name = bsp._rgb_name(_col[2], _col[1], _col[0])   # tracker color is BGR
+                    return f" [{_name}, {abs(_ang):.0f}deg {_side}, {_rng:.1f}m]"
+                for _ln in (tracker_logs or []):
+                    if "PRUNE" in _ln:
+                        self.get_logger().warn(f"[EVICT]{_whereis(_ln)} {_ln.strip()}")
+                        # (BLACK-GHOST RViz visual removed by request -- evicted planes just vanish;
+                        #  the [EVICT] console line above remains the eviction signal)
+                    # ([SPILL] console echo removed by request -- spill activity still appears in
+                    #  plane_tracker_log.txt and the reproject panels; evictions still log [EVICT])
             except Exception as e:
                 self.get_logger().warn(f"[global-map] update failed: {e}", throttle_duration_sec=5.0)
             tracks = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
@@ -1553,12 +1674,19 @@ class GlassKillerNode(Node):
         oxyz_parts, orgb_parts = [], []                # dense obstacle walls
         for ti, (apex, p0, p1, color, fixed, mask) in enumerate(tracks):
             b, g, r = int(color[0]), int(color[1]), int(color[2])      # track colour is BGR
-            corners = np.stack([p0 + up * hh, p1 + up * hh,             # TL, TR
-                                p1 - up * hh, p0 - up * hh]).astype(np.float32)   # BR, BL
+            vr = track_vr[ti] if track_vr is not None else None
+            if vr is not None and vr[0] is not None and vr[1] is not None and pose is not None:
+                # TRUE vertical extent (v0..v1, world z) -- the display previously drew a fixed
+                # +/-hh slab about the ground line, hiding the upper half of tall glass
+                corners = np.array([[p0[0], p0[1], float(vr[1])], [p1[0], p1[1], float(vr[1])],
+                                    [p1[0], p1[1], float(vr[0])], [p0[0], p0[1], float(vr[0])]],
+                                   np.float32)
+            else:
+                corners = np.stack([p0 + up * hh, p1 + up * hh,             # TL, TR
+                                    p1 - up * hh, p0 - up * hh]).astype(np.float32)   # BR, BL
             patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
             xyz_parts.append(patch)
             rgb_parts.append(np.tile(np.array([[r, g, b]], np.uint8), (patch.shape[0], 1)))
-            vr = track_vr[ti] if track_vr is not None else None
             wall = self._track_wall_patch(p0, p1, vr, up, float(self.global_plane_grid_m),
                                           end_inset=float(self.obstacle_end_inset_m))
             oxyz_parts.append(wall)
@@ -1568,6 +1696,14 @@ class GlassKillerNode(Node):
                if xyz_parts else np.empty((0, 3), np.float32))
         rgb = (np.concatenate(rgb_parts, 0).astype(np.uint8)
                if rgb_parts else np.empty((0, 3), np.uint8))
+        # append the BLACK ghosts of recently evicted planes (3s lifetime) so evictions are
+        # visible in the SAME display as the live map; no live track ever renders pure black
+        _now = time.time()
+        self._evict_ghosts = [g for g in self._evict_ghosts if g[0] > _now]
+        if self._evict_ghosts:
+            _gx = np.concatenate([g[1] for g in self._evict_ghosts], axis=0)
+            xyz = np.concatenate([xyz, _gx], axis=0)
+            rgb = np.concatenate([rgb, np.zeros((_gx.shape[0], 3), np.uint8)], axis=0)
         self.pub_global_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
         # Drive /glass_killer/planes from the TRACKER too, so an EVICTED plane disappears from BOTH
         # topics (the per-frame _publish_planes is skipped while the global map is on).
@@ -1598,6 +1734,15 @@ class GlassKillerNode(Node):
         xyz_parts, rgb_parts = [], []
         for ti, (apex, p0, p1, color, fixed, mask) in enumerate(tracks):
             b, g, r = int(color[0]), int(color[1]), int(color[2])
+            vrf = track_vr[ti] if track_vr is not None and ti < len(track_vr) else None
+            if vrf is not None and vrf[0] is not None and vrf[1] is not None and pose is not None:
+                corners = np.array([[p0[0], p0[1], float(vrf[1])], [p1[0], p1[1], float(vrf[1])],
+                                    [p1[0], p1[1], float(vrf[0])], [p0[0], p0[1], float(vrf[0])]],
+                                   np.float32)
+                patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
+                xyz_parts.append(patch)
+                rgb_parts.append(np.tile(np.array([[r, g, b]], np.uint8), (patch.shape[0], 1)))
+                continue
             corners = np.stack([p0 + up * hh, p1 + up * hh,
                                 p1 - up * hh, p0 - up * hh]).astype(np.float32)
             patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
@@ -1636,23 +1781,33 @@ class GlassKillerNode(Node):
                 col = (di + R) * cp; row = (R - dj) * cp
                 if c in obst:
                     color = (0, 140, 255); dig = None            # orange (BGR)
-                elif f > s:
-                    v = int(90 + 55 * min(f, tmax)); color = (0, v, 0); dig = str(f)    # green
-                elif s > f:
+                elif s >= f and s > 0:
+                    # SEED shown on co-occurrence/ties: glass presence takes display priority
                     v = int(90 + 55 * min(s, tmax)); color = (v, 0, v); dig = str(s)    # magenta
                 else:
-                    color = (120, 120, 120); dig = str(f)        # tied (both > 0)
+                    v = int(90 + 55 * min(f, tmax)); color = (0, v, 0); dig = str(f)    # green
                 cv2.rectangle(img, (col, row), (col + cp - 1, row + cp - 1), color, -1)
                 if dig is not None and cp >= 12:
                     cv2.putText(img, dig, (col + 2, row + cp - 3),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.34, (240, 240, 240), 1, cv2.LINE_AA)
+        # TRACKED PLANES overlaid as ground lines in their own track colors
+        for tp in tk.planes:
+            try:
+                x0 = (float(tp.p0[gi]) / mk - (ri - R)) * cp
+                y0 = ((rj + R) - float(tp.p0[gj]) / mk) * cp
+                x1 = (float(tp.p1[gi]) / mk - (ri - R)) * cp
+                y1 = ((rj + R) - float(tp.p1[gj]) / mk) * cp
+                b_, g_, r_ = int(tp.color[0]), int(tp.color[1]), int(tp.color[2])
+                cv2.line(img, (int(x0), int(y0)), (int(x1), int(y1)), (b_, g_, r_), 3, cv2.LINE_AA)
+            except Exception:
+                pass
         # robot marker at window center + gridlines every 10 cells (=1 m at 0.1 m cells)
         cc = R * cp + cp // 2
         cv2.drawMarker(img, (cc, cc), (255, 255, 0), cv2.MARKER_CROSS, 18, 2)
         for k in range(0, N + 1, 10):
             cv2.line(img, (k * cp, 0), (k * cp, N * cp), (45, 45, 45), 1)
             cv2.line(img, (0, k * cp), (N * cp, k * cp), (45, 45, 45), 1)
-        hdr = (f"frame {fid}  GREEN=floor MAGENTA=seed GRAY=tie ORANGE=obst  "
+        hdr = (f"frame {fid}  MAGENTA=seed(wins/ties) GREEN=floor ORANGE=obst LINES=planes  "
                f"win +/-{R}cell ({R*mk:.1f}m)  cell={mk:.2f}m")
         cv2.rectangle(img, (0, 0), (N * cp, 20), (0, 0, 0), -1)
         cv2.putText(img, hdr, (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
@@ -1788,8 +1943,10 @@ class GlassKillerNode(Node):
                 cv2.circle(right, (int(u[k]), int(v[k])), 1, col, -1)
             cu, cv2v = int(np.median(u)), int(np.median(v))
             iou = float(d.get("iou", 0.0))
-            if not det:                                        # IoU gate failed -> not spill-judged
-                lab = f"m{d['mask']} iou={iou*100:.0f}% (skip)"; lcol = (200, 200, 200)
+            _judged = bool(d.get("judged", det))
+            if not _judged:                                    # NOT judged this frame -> say WHY
+                lab = (f"m{d['mask']} iou={iou*100:.0f}% spill={d.get('spill',0)*100:.0f}% "
+                       f"(skip:{d.get('skip_why','?')})"); lcol = (200, 200, 200)
             else:
                 hot = d["spill"] >= thr
                 lab = (f"m{d['mask']} iou={iou*100:.0f}% spill={d['spill']*100:.0f}%"
@@ -1802,7 +1959,7 @@ class GlassKillerNode(Node):
         left = cv2.resize(left, (lw, h)); right = cv2.resize(right, (rw, h))
         panel = np.hstack([left, right])
         cv2.putText(panel, f"frame {fid}  LEFT: GREEN=SAM mask BLUE=reproj plane YELLOW=overlap(IoU)  "
-                           f"RIGHT: GREEN=on-mask RED=spill GRAY=skip(IoU<gate)",
+                           f"RIGHT: GREEN=on-mask RED=spill GRAY=not judged (skip:novis|cov|far|move)",
                     (8, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.imwrite(os.path.join(self.reproject_panel_dir, f"reproject_{fid:06d}.png"), panel)
 
