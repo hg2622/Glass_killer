@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-glass_killer_pipeline.py
+batch_bigmask_contact_vertical_lines_planes.py
 
 Big-mask-only contact-touch vertical-lines / planes.
 
@@ -79,7 +79,8 @@ MASK_COLORS_BGR = _dcf.MASK_COLORS_BGR
 from sam3.model.sam3_image_processor import Sam3Processor
 
 
-def find_pairs(habitat_dir: str, max_samples: int, frame_stride: int = 1, start_frame: int = 0) -> List[Tuple[int, str, str]]:
+def find_pairs(habitat_dir: str, max_samples: int, frame_stride: int = 1, start_frame: int = 0,
+               skip_frame_ranges: str = "") -> List[Tuple[int, str, str]]:
     ply_files = sorted(glob.glob(os.path.join(habitat_dir, "cloud_*.ply")))
     pairs: List[Tuple[int, str, str]] = []
 
@@ -107,6 +108,17 @@ def find_pairs(habitat_dir: str, max_samples: int, frame_stride: int = 1, start_
             if os.path.isfile(p):
                 rgb = p
                 break
+        # projection-mismatch guard: silently substituting the other camera's image feeds a
+        # pano into the pinhole model (or vice versa) and every plane lands off the walls
+        # (tepper_2nd gkpin 4% ever vs 45% with the true pinhole crop) -- fail loudly instead.
+        if rgb is not None:
+            _base = os.path.basename(rgb)
+            if _PINHOLE is not None and _base.startswith("rgb_"):
+                raise RuntimeError(f"pinhole run but only pano image found for frame {fid} ({_base}); "
+                                   "provide pinhole_NNNNNN.jpg (e.g. pano remap) or drop --pinhole-cfg")
+            if _PINHOLE is None and _base.startswith("pinhole_"):
+                raise RuntimeError(f"360 run but only pinhole image found for frame {fid} ({_base}); "
+                                   "this scene cannot support a 360 run")
 
         if rgb is not None:
             pairs.append((fid, ply_path, rgb))
@@ -114,6 +126,17 @@ def find_pairs(habitat_dir: str, max_samples: int, frame_stride: int = 1, start_
     # Start at a given frame id (skip everything earlier) BEFORE stride / max-samples.
     if start_frame > 0:
         pairs = [p for p in pairs if p[0] >= int(start_frame)]
+
+    # EXCLUDE frame-id ranges (e.g. "266-283,450-451"): drop bad pose segments (teleports).
+    if skip_frame_ranges:
+        _skip = set()
+        for rng in str(skip_frame_ranges).split(","):
+            rng = rng.strip()
+            if not rng:
+                continue
+            a, _, b = rng.partition("-")
+            _skip.update(range(int(a), int(b or a) + 1))
+        pairs = [p for p in pairs if p[0] not in _skip]
 
     # Keep every Nth frame (0, N, 2N, ...) BEFORE the max-samples cap.
     if frame_stride > 1:
@@ -806,7 +829,7 @@ def _mask_vertical_edge_corners(mask: np.ndarray, margin_px: int, W: int, H: int
 
 
 def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=None,
-                                 debug_out=None):
+                                 debug_out=None, _vp_retry=True):
     """PINHOLE corner rays from REAL edge lines (FOV-truncation aware).
 
     A border-clipped pane's extreme corners are FRUSTUM artifacts. So instead:
@@ -822,7 +845,9 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
     if xs.size < 30:
         return None, 0
     marg = float(getattr(args, "pinhole_border_margin_px", 8.0))
-    band = float(getattr(args, "pinhole_edge_ransac_band_px", 3.0))
+    # TIGHT band -- the line must BOUND the mask trace; direction averaging comes from the
+    # whole-edge sampling + PCA polish, not from a loose band.
+    band = float(getattr(args, "pinhole_edge_ransac_band_px", 4.0))
     iters = int(getattr(args, "pinhole_edge_ransac_iters", 120))
     rng = np.random.default_rng(0)
 
@@ -841,31 +866,77 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
     right = np.stack([xr[last_r], yr[last_r]], 1).astype(np.float64)          # (u_max, v)
 
     def _ransac_line(P, horizontal, max_ang_deg):
-        """Best straight line on chain P; returns (p0, d_unit, endpoints, inl_pts) or None."""
+        """Best straight line on chain P; returns (p0, d_unit, endpoints, inl_pts) or None.
+
+        WHOLE-EDGE fit: (a) hypothesis pairs must be FAR APART (>=35% of the chain's extent),
+        so every candidate line is a global statement about the edge, not a local chord of a
+        noise wiggle; (b) score = inlier count x along-line SPAN, so a long clean edge beats
+        a short dense noise cluster even when the cluster has more raw inliers; (c) the winner
+        is POLISHED by a least-squares (PCA) refit over its inliers, then re-inliered once."""
         if len(P) < 12:
             return None
+        axis = 0 if horizontal else 1
+        ext = float(P[:, axis].max() - P[:, axis].min())
+        # PARTIAL segments are legal: a clean straight run that covers only part of the edge
+        # (rest occluded/ragged) must still be proposable, so the pair separation only rules
+        # out micro-chords -- the FILL requirement below is what kills noise lines.
+        min_sep = max(12.0, 0.10 * ext)
+
+        def _gate(d):
+            ang = np.degrees(np.arctan2(abs(d[1]), abs(d[0])))       # vs horizontal
+            return (ang <= max_ang_deg) if horizontal else ((90.0 - ang) <= max_ang_deg)
+
         best = None
         for _ in range(iters):
             i, j = rng.integers(0, len(P), 2)
             d = P[j] - P[i]
             n2 = float(np.hypot(d[0], d[1]))
-            if n2 < 8:
+            if n2 < min_sep:
                 continue
             d = d / n2
-            ang = np.degrees(np.arctan2(abs(d[1]), abs(d[0])))       # vs horizontal
-            if horizontal and ang > max_ang_deg:
-                continue
-            if not horizontal and (90.0 - ang) > max_ang_deg:
+            if not _gate(d):
                 continue
             nrm = np.array([-d[1], d[0]])
             dist = np.abs((P - P[i]) @ nrm)
             inl = dist <= band
-            if best is None or inl.sum() > best[0]:
-                best = (int(inl.sum()), P[i].copy(), d.copy(), inl.copy())
-        if best is None or best[0] < 12:
+            cnt = int(inl.sum())
+            if cnt < 12:
+                continue
+            t = (P[inl] - P[i]) @ d
+            spn = float(t.max() - t.min())
+            # TRACE GATE: the line must densely follow the boundary over the span it claims
+            # (chains give ~1 px per column, so a true edge has fill ~1). Lines skimming
+            # sparse noise fail the gate outright; among tracers the LONGEST span wins --
+            # so a clean PARTIAL segment beats noise, and a full edge beats the partial.
+            fill = min(1.0, cnt / max(spn, 1.0))
+            if fill < 0.55:
+                continue
+            score = spn
+            if best is None or score > best[0]:
+                best = (score, P[i].copy(), d.copy(), inl.copy())
+        if best is None:
             return None
         _, p0, d, inl = best
+        # least-squares polish: PCA direction of ALL current inliers = the edge as a whole
         Q = P[inl]
+        c = Q.mean(axis=0)
+        _, _, vt = np.linalg.svd(Q - c, full_matrices=False)
+        d2 = vt[0] / (np.linalg.norm(vt[0]) + 1e-12)
+        if _gate(d2):
+            nrm2 = np.array([-d2[1], d2[0]])
+            inl2 = np.abs((P - c) @ nrm2) <= band
+            if int(inl2.sum()) >= int(inl.sum()):
+                p0, d, inl = c, d2, inl2
+                Q = P[inl]
+        # ANY-BORDER guard: _strip only removes pixels hugging the chain's OWN side, so a
+        # winning line can still ride a DIFFERENT image border (e.g. a "bottom" line lying
+        # along the left FOV cut). A line substantially made of border pixels is the frustum,
+        # not a pane edge -> never a support line.
+        _bfrac = float(getattr(args, "pinhole_edge_border_inlier_frac", 0.25))
+        _on_border = ((Q[:, 0] <= marg) | (Q[:, 0] >= W - 1 - marg)
+                      | (Q[:, 1] <= marg) | (Q[:, 1] >= H - 1 - marg))
+        if float(_on_border.mean()) > _bfrac:
+            return None
         t = (Q - p0) @ d
         return p0, d, (p0 + t.min() * d, p0 + t.max() * d), Q
 
@@ -883,7 +954,8 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
             keep = P[:, 0] < W - 1 - marg
         return P[keep]
 
-    max_h = float(getattr(args, "pinhole_h_edge_max_ang", 40.0))
+    max_h = float(getattr(args, "pinhole_h_edge_max_ang", 60.0))   # 60: a near-edge-on wall's TRUE
+    # horizontal edge projects steeper than the old 40 (b15/frame80: real top edge at 51deg)
     max_v = float(getattr(args, "pinhole_v_edge_max_ang", 30.0))
     f_top = _ransac_line(_strip(top, "top"), True, max_h)
     f_bot = _ransac_line(_strip(bot, "bot"), True, max_h)
@@ -892,6 +964,10 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
     r_top, r_bot = f_top is not None, f_bot is not None
     r_left, r_right = f_left is not None, f_right is not None
     n_real = int(r_top) + int(r_bot) + int(r_left) + int(r_right)
+    if debug_out is not None:   # ALWAYS record which edges fit, even when we return None below
+        debug_out["real"] = {"top": r_top, "bot": r_bot, "left": r_left, "right": r_right}
+        # every candidate support line, trusted or not (audit overlays)
+        debug_out["fits_all"] = {"top": f_top, "bot": f_bot, "left": f_left, "right": f_right}
 
     def _span(f):
         return float(np.hypot(*(f[2][1] - f[2][0]))) if f is not None else -1.0
@@ -909,6 +985,16 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
             return float("inf")                              # horizon-parallel: VP at infinity
         return float(p[0] + (float(_PINHOLE["cy"]) - p[1]) * d[0] / d[1])
 
+    def _qual(f):
+        """Trace quality: span x fill -- how long AND how densely the line follows the chain.
+        This replaces both the span-only pick and the blanket 'prefer top' bias: an OCCLUDED
+        top edge (short/sparse trace) loses to a clean long bottom edge, and vice versa."""
+        if f is None:
+            return -1.0
+        spn = float(np.hypot(*(f[2][1] - f[2][0])))
+        fill = min(1.0, len(f[3]) / max(spn, 1.0))
+        return spn * fill
+
     concurrence = None
     if r_top and r_bot:
         u1, u2 = _horizon_u(f_top), _horizon_u(f_bot)
@@ -916,20 +1002,159 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
         tol_vp = float(getattr(args, "pinhole_vp_concur_tol_px", 0.35)) * W
         concurrence = bool(both_inf or (np.isfinite(u1) and np.isfinite(u2)
                                         and abs(u1 - u2) <= tol_vp))
-        if concurrence:
-            fh, hside = max(((f_top, "top"), (f_bot, "bot")), key=lambda t: _span(t[0]))
-        else:
-            fh, hside = f_top, "top"                         # distrust the bottom (parapet/sill)
-    elif r_top:
-        fh, hside = f_top, "top"
-    elif r_bot:
-        fh, hside = f_bot, "bot"
-    else:
+    if not (r_top or r_bot):
         return None, n_real
+    fx = _PINHOLE["fx"]; fy = _PINHOLE["fy"]
+    cx = _PINHOLE["cx"]; cyp = _PINHOLE["cy"]
+
+    def _edge_cond_d3(f):
+        """CONDITIONING of the depth-free direction this horizontal fit would give:
+        cond = |ra_u x rb_u| * |n_u x g| (unit endpoint rays). The first factor is the
+        angular span; the second goes to 0 as the edge approaches CAMERA HEIGHT (n // g),
+        where an image-straight line is consistent with ANY wall yaw (frame80 b15: the
+        eye-level occluder bottom line had cond ~0.004 vs ~0.23 for the true top edge).
+        d3's yaw noise scales ~ pixel-noise / cond."""
+        A, B = f[2]
+        ra = np.array([(A[0] - cx) / fx, (A[1] - cyp) / fy, 1.0]); ra /= np.linalg.norm(ra)
+        rb = np.array([(B[0] - cx) / fx, (B[1] - cyp) / fy, 1.0]); rb /= np.linalg.norm(rb)
+        n = np.cross(ra, rb); nn = float(np.linalg.norm(n))
+        if nn < 1e-12:
+            return 0.0
+        return nn * float(np.linalg.norm(np.cross(n / nn, np.array([0.0, 1.0, 0.0]))))
+
+    # DIRECTION-CONDITIONING selection (replaces the span x fill quality pick): every real
+    # horizontal edge is a candidate, best-conditioned first; below dir_trust_min_cond an
+    # edge can NEVER orient a trusted quad. A candidate that fails the quad construction
+    # (VP-in-pane / degenerate) falls through to the NEXT candidate, so an eye-level
+    # occluder line no longer blocks a steep but honest opposite edge.
+    _min_cond = float(getattr(args, "dir_trust_min_cond", 0.02))
+    h_cands = [(f, s, _edge_cond_d3(f)) for f, s in ((f_top, "top"), (f_bot, "bot"))
+               if f is not None]
+    if debug_out is not None:
+        debug_out["h_cond"] = {s: round(c, 4) for _, s, c in h_cands}
+    h_cands = sorted([t for t in h_cands if t[2] >= _min_cond], key=lambda t: -t[2])
+    if not h_cands:
+        return None, n_real           # every horizontal edge direction-degenerate -> untrusted
+    # ── SUPPORT-QUAD mode (360-style: one solid edge orients, the MASK sizes) ──
+    # The solid horizontal edge gives the depth-free 3D direction / VP as usual, but instead
+    # of anchoring corners on fitted endpoints, take the two SUPPORT LINES of the whole mask
+    # within the VP pencil (robust percentiles, so single-pixel spurs can't drag the quad)
+    # and the mask's extreme columns as the verticals. Needs NO real vertical edge.
+    _vp_fails = []                                           # (vpu, uL, uR, hside) per guard hit
+    def _quad_support_from(fh, hside):
+        A, B = fh[2]
+        if A[0] > B[0]:
+            A, B = B, A
+        ra = np.array([(A[0] - cx) / fx, (A[1] - cyp) / fy, 1.0])
+        rb = np.array([(B[0] - cx) / fx, (B[1] - cyp) / fy, 1.0])
+        n_h = np.cross(ra, rb)
+        n_h /= (np.linalg.norm(n_h) + 1e-12)
+        d3 = np.cross(n_h, np.array([0.0, 1.0, 0.0]))
+        nd3 = float(np.linalg.norm(d3))
+        if nd3 < 1e-9:
+            return None
+        d3 /= nd3
+        qlo = float(getattr(args, "pinhole_quad_support_pct", 0.5))
+        # WIDTH from mask MASS, not extremes: a column only counts if it carries real mask
+        # height (>= 15% of the median column), so a thin noise tail crossing a mullion can't
+        # drag the quad sideways (the m11/m18 over-wide failure).
+        _cols = top[:, 0]                                    # per-column chains built above
+        _mass = bot[:, 1] - top[:, 1] + 1.0
+        _mmed = float(np.median(_mass))
+        _solid = _mass >= max(3.0, 0.15 * _mmed)
+        if _solid.sum() < 4:
+            return None
+        uL = float(_cols[_solid].min()); uR = float(_cols[_solid].max())
+        if uR - uL < 2.0:
+            return None
+        u0 = 0.5 * (uL + uR)                                 # intercept REFERENCE column = mask center
+        # support lines from the top/bottom CHAINS of the solid columns only (one boundary
+        # pixel per column -> percentile trim is a trim over columns, i.e. over the edge itself)
+        Ut = top[_solid, 0].astype(np.float64); Vt = top[_solid, 1].astype(np.float64)
+        Ub = bot[_solid, 0].astype(np.float64); Vb = bot[_solid, 1].astype(np.float64)
+        if abs(d3[2]) > 1e-6:
+            vpu = fx * d3[0] / d3[2] + cx
+            vpv = fy * d3[1] / d3[2] + cyp
+            # pad 0.25 (was 0.5): a VP just past the mask edge is a legitimately near-edge-on
+            # wall (frame80 b15 top edge: VP 118px = 0.30 width beyond the pane); only a VP
+            # actually inside/nearly-inside the pane makes the support lines cross.
+            _pad = float(getattr(args, "pinhole_vp_guard_pad_frac", 0.25)) * (uR - uL)
+            if uL - _pad <= vpu <= uR + _pad:
+                _vp_fails.append((float(vpu), float(uL), float(uR), hside))
+                if debug_out is not None:
+                    debug_out["vp_guard"] = {"hside": hside, "vpu": float(vpu),
+                                             "uL": float(uL), "uR": float(uR), "pad": float(_pad)}
+                return None                                  # VP inside/near the pane: lines cross
+            # anchoring at u0 (inside the mask) keeps (u0-vpu) and (U-vpu) the SAME SIGN, so
+            # the intercept ordering is monotonic (anchoring at cx flipped when the VP fell
+            # between the image center and the mask)
+            it = vpv + (Vt - vpv) * (u0 - vpu) / (Ut - vpu)
+            ib = vpv + (Vb - vpv) * (u0 - vpu) / (Ub - vpu)
+            def _v_at(u, c):
+                return vpv + (c - vpv) * (u - vpu) / (u0 - vpu)
+        else:                                                # fronto-parallel: VP at infinity
+            dK0 = (B - A) / (np.linalg.norm(B - A) + 1e-12)
+            slope = dK0[1] / dK0[0] if abs(dK0[0]) > 1e-9 else 0.0
+            it = Vt + slope * (u0 - Ut)
+            ib = Vb + slope * (u0 - Ub)
+            def _v_at(u, c):
+                return c + slope * (u - u0)
+        c_top = float(np.percentile(it, 2.0))                # graze the TOP chain (2% column trim)
+        c_bot = float(np.percentile(ib, 98.0))               # graze the BOTTOM chain
+        Cs = np.array([[uL, _v_at(uL, c_top)], [uR, _v_at(uR, c_top)],
+                       [uR, _v_at(uR, c_bot)], [uL, _v_at(uL, c_bot)]], np.float64)
+        if Cs[0][1] >= Cs[3][1] or Cs[1][1] >= Cs[2][1]:     # top/bot flipped -> degenerate
+            return None
+        if debug_out is not None:
+            debug_out.update({"quad_support": True, "hside": hside, "d3": d3, "quad": Cs.copy(),
+                              # the SOLID edge segment that oriented the quad (debug overlays)
+                              "support_seg": (A.copy(), B.copy()),
+                              "fits": {hside: fh}})     # downstream reads fits[hside][2] for edge span
+        return Cs.astype(np.float32)
+
+    if bool(getattr(args, "pinhole_quad_support", False)):
+        for fh, hside, _cond in h_cands:                     # best-conditioned edge first
+            Cs = _quad_support_from(fh, hside)
+            if Cs is not None:
+                if debug_out is not None:
+                    debug_out["d3_cond"] = float(_cond)
+                return Cs, n_real
+        # VP-TRUNCATE RETRY: a wall running toward its OWN vanishing point (deep-oblique,
+        # e.g. a corridor wall parallel to motion) puts the VP inside the mask's column
+        # span, so the support-line construction is degenerate over the FULL mask -- but
+        # the NEAR portion of the same edge determines the same VP just as accurately
+        # (measured: 15%-70% truncation moves d3 < 2deg). Cut the columns near the VP so
+        # the guard band clears, and re-run the whole fit ONCE on the near piece. The
+        # trusted quad then covers the near (safety-relevant) part of the wall; later
+        # frames extend it as the robot advances.
+        if _vp_retry and _vp_fails and bool(getattr(args, "pinhole_vp_truncate", True)):
+            vpu, uL, uR, _ = _vp_fails[0]                    # best-conditioned edge's failure
+            _f = float(getattr(args, "pinhole_vp_guard_pad_frac", 0.25))
+            _mrg = 12.0                                      # clear the band with margin
+            mm = np.asarray(mask, bool).copy()
+            if vpu >= 0.5 * (uL + uR):                       # VP on the right: keep the LEFT piece
+                ucut = (vpu + _f * uL) / (1.0 + _f) - _mrg   # uR'=ucut -> vpu > uR' + f*(uR'-uL)
+                keep_frac = (ucut - uL) / max(uR - uL, 1.0)
+                mm[:, int(max(0.0, ucut)):] = False
+            else:                                            # VP on the left: keep the RIGHT piece
+                ucut = (vpu + _f * uR) / (1.0 + _f) + _mrg   # uL'=ucut -> vpu < uL' - f*(uR-uL')
+                keep_frac = (uR - ucut) / max(uR - uL, 1.0)
+                mm[:, :int(min(float(W - 1), ucut))] = False
+            if keep_frac >= 0.25 and int(mm.sum()) >= 30:
+                Cs2, _ = _mask_pinhole_corners_ransac(mm, W, H, args, debug_out=debug_out,
+                                                      _vp_retry=False)
+                if Cs2 is not None:
+                    if debug_out is not None:
+                        debug_out["vp_truncated"] = {"vpu": float(vpu), "ucut": float(ucut),
+                                                     "keep_frac": float(keep_frac)}
+                    return Cs2, n_real
+        return None, n_real
+
     vcands = [(f, s) for f, ok, s in ((f_left, r_left, "left"), (f_right, r_right, "right")) if ok]
     if not vcands:
         return None, n_real
     fv, vside = max(vcands, key=lambda t: _span(t[0]))
+    fh, hside, _hcond = h_cands[0]                           # best-conditioned horizontal edge
 
     # ── VANISHING-POINT construction (depth-free, projectively correct) ──
     # The known horizontal edge's interpretation plane (normal n = ray_a x ray_b) plus the
@@ -996,12 +1221,37 @@ def _mask_pinhole_corners_ransac(mask: np.ndarray, W: int, H: int, args, ys_xs=N
     # valid 3D ray, and only the UNCLIPPED quad keeps the pane's top/bottom edges 3D-flat
     # (clipping bends the border-side ray to the frustum -> skewed plane).
     Cn = np.array([topq[0], topq[1], botq[1], botq[0]], np.float64)   # TL, TR, BR, BL
+    # DEGENERATE-QUAD GUARD (curved silhouettes): on a curved boundary the straight-line fits
+    # are chords, and the VP assembly can (a) collapse the width (uF ~ uV when the horizontal
+    # fit caught only a short arc segment) or (b) fling the derived edge far outside the mask
+    # (tilted "vertical" chord anchors the top edge high above the pane). Either way the quad
+    # no longer represents the pane -> return None so the caller uses the aligned-corner
+    # fallback (and the angle gate disarms to dv/dh). Border-cut masks keep their legitimate
+    # off-image overshoot: the escape rule only fires on the sides where the mask itself does
+    # NOT touch the image border.
+    bb_u0, bb_u1 = float(xs.min()), float(xs.max())
+    bb_v0, bb_v1 = float(ys.min()), float(ys.max())
+    bb_w = max(bb_u1 - bb_u0, 1.0); bb_h = max(bb_v1 - bb_v0, 1.0)
+    _min_wfrac = float(getattr(args, "pinhole_quad_min_width_frac", 0.35))
+    _esc_frac = float(getattr(args, "pinhole_quad_escape_frac", 0.6))
+    quad_w = abs(float(uF) - float(uV))
+    _top_escape = (bb_v0 > marg) and (min(Cn[0][1], Cn[1][1]) < bb_v0 - _esc_frac * bb_h)
+    _bot_escape = (bb_v1 < H - 1 - marg) and (max(Cn[2][1], Cn[3][1]) > bb_v1 + _esc_frac * bb_h)
+    if quad_w < _min_wfrac * bb_w or _top_escape or _bot_escape:
+        if debug_out is not None:
+            debug_out.update({"degenerate_quad": {"quad_w": quad_w, "bb_w": bb_w,
+                                                  "top_escape": bool(_top_escape),
+                                                  "bot_escape": bool(_bot_escape)}})
+        return None, n_real
     if debug_out is not None:
         debug_out.update({"fits": {"top": f_top, "bot": f_bot, "left": f_left, "right": f_right},
                           "real": {"top": r_top, "bot": r_bot, "left": r_left, "right": r_right},
                           "concurrence": concurrence,
                           "horizon_u": {"top": _horizon_u(f_top), "bot": _horizon_u(f_bot)},
-                          "hside": hside, "vside": vside, "d3": d3,
+                          "hside": hside, "vside": vside, "d3": d3, "d3_cond": float(_hcond),
+                          # the RANSAC support segment that oriented the quad (same key as the
+                          # quad-support path, so the s-key overlay highlights it on BOTH paths)
+                          "support_seg": (A.copy(), B.copy()),
                           "vp": (np.array([fx * d3[0] / d3[2] + cx, fy * d3[1] / d3[2] + cyp])
                                  if abs(d3[2]) > 1e-6 else None),
                           "anchor": p_anchor, "quad": Cn.copy()})
@@ -1720,7 +1970,9 @@ def _build_mask_corner_ray_records(
         _cf_diag = None
         _cr_info = None; _cr_pre = None
         _pin_trusted = False
+        _pin_dbg = {}                              # stays empty on the 360 path (pin_* rec fields read it)
         _d3_360 = None; _span_360 = 0.0            # 360 angle-par trusted direction (opt-in)
+        _cond_360 = 0.0; _hside_360 = None         # conditioning + which edge (top/bot) d3 came from
         if _PINHOLE is not None:
             # PINHOLE ray points: RANSAC REAL edge lines (border-clipped edges rejected) ->
             # 2D parallelogram from one real horizontal + one real vertical (visible spans).
@@ -1770,17 +2022,29 @@ def _build_mask_corner_ray_records(
             if (bool(getattr(args, "par_360_angle", False)) and _cr_info is not None
                     and _cr_info.get("status") in ("clean", "fixed-top", "fixed-bot")
                     and len(corners_uv) == 4):
+                # BOTH horizontal edges are candidates (no forced top): pick the better-
+                # CONDITIONED direction. cond = |r0 x r1| * |n_u x g| -> 0 for a short span
+                # AND for an edge at CAMERA HEIGHT (the equator), where an image-straight
+                # line carries no yaw information; below dir_trust_min_cond the mask stays
+                # UNTRUSTED (classic dv/dh gate) instead of trusting a noise direction.
                 _po = float(getattr(args, "pano_pixel_offset", 1.0))
-                _r0 = np.asarray(_pano_pixel_to_unit_ray_cam(float(corners_uv[0][0]), float(corners_uv[0][1]),
-                                                             W, H, pixel_offset=_po), np.float64)
-                _r1 = np.asarray(_pano_pixel_to_unit_ray_cam(float(corners_uv[1][0]), float(corners_uv[1][1]),
-                                                             W, H, pixel_offset=_po), np.float64)
-                _nh = np.cross(_r0, _r1); _nn = float(np.linalg.norm(_nh))
-                if _nn > 1e-9:
+                _mc = float(getattr(args, "dir_trust_min_cond", 0.02))
+                for _ei, _ej, _elb in ((0, 1, "top"), (3, 2, "bot")):
+                    _r0 = np.asarray(_pano_pixel_to_unit_ray_cam(float(corners_uv[_ei][0]), float(corners_uv[_ei][1]),
+                                                                 W, H, pixel_offset=_po), np.float64)
+                    _r1 = np.asarray(_pano_pixel_to_unit_ray_cam(float(corners_uv[_ej][0]), float(corners_uv[_ej][1]),
+                                                                 W, H, pixel_offset=_po), np.float64)
+                    _nh = np.cross(_r0, _r1); _nn = float(np.linalg.norm(_nh))
+                    if _nn < 1e-9:
+                        continue
                     _d3 = np.cross(_nh / _nn, np.array([0.0, 1.0, 0.0])); _dn = float(np.linalg.norm(_d3))
-                    if _dn > 1e-9:
+                    if _dn < 1e-9:
+                        continue
+                    _cnd = _nn * _dn
+                    if _cnd >= _mc and _cnd > _cond_360:
+                        _cond_360 = _cnd; _hside_360 = _elb
                         _d3_360 = _d3 / _dn
-                        _span_360 = float(abs(corners_uv[1][0] - corners_uv[0][0]))
+                        _span_360 = float(abs(corners_uv[_ej][0] - corners_uv[_ei][0]))
         rays = [_pano_pixel_to_unit_ray_cam(u, v, W, H, pixel_offset=args.pano_pixel_offset) for u, v in corners_uv]
         reg_frac = float(getattr(args, "corner_regularize_frac", 0.20))
         moved = -1
@@ -1835,7 +2099,24 @@ def _build_mask_corner_ray_records(
             "dir3_span_px": (float(np.hypot(*(np.asarray(_pin_dbg["fits"][_pin_dbg["hside"]][2][1])
                                               - np.asarray(_pin_dbg["fits"][_pin_dbg["hside"]][2][0]))))
                              if _pin_trusted and _pin_dbg.get("hside") else _span_360),
+            # conditioning of dir3 (|ra x rb| * |n_u x g|): how much yaw information the chosen
+            # support edge actually carries; already floor-gated at trust time, kept for the log
+            "dir3_cond": (float(_pin_dbg["d3_cond"]) if _pin_trusted and _pin_dbg.get("d3_cond") is not None
+                          else (float(_cond_360) if _d3_360 is not None else None)),
             "corners_uv": corners_uv,
+            # SUPPORT-QUAD debug: the solid RANSAC edge segment ((u,v),(u,v)) that oriented the
+            # quad, drawn on the curve-repair overlay. None when the VP-endpoint path was used.
+            "pin_support_seg": (tuple(map(tuple, _pin_dbg["support_seg"]))
+                                if _pin_trusted and _pin_dbg.get("support_seg") is not None else
+                                # 360: the chosen repaired-edge segment, so the s-key overlay
+                                # highlights WHICH edge oriented d3 there too
+                                ((tuple(map(float, corners_uv[0 if _hside_360 == "top" else 3])),
+                                  tuple(map(float, corners_uv[1 if _hside_360 == "top" else 2])))
+                                 if _d3_360 is not None else None)),
+            "pin_hside": (_pin_dbg.get("hside") if _pin_trusted else _hside_360),   # which edge (top/bot) d3 came from
+            "pin_quad_support": bool(_pin_trusted and _pin_dbg.get("quad_support", False)),
+            # which mask edges passed the whole-edge line fit (why dir3/arrow may be missing)
+            "pin_edges_real": _pin_dbg.get("real"),
             "rays": rays,
             "color_i": int(color_i),
             "moved_corner": int(moved),
@@ -1945,14 +2226,20 @@ def _build_lowres_winner_xyz_from_pano_projection(
     return xyz_lr, uv_lr, range_lr, valid_lr
 
 
+_WORLD_SAVE_POSE = None   # set per frame in process_frame; when set, EVERY per-frame debug ply
+                          # (scene cloud, seeds, rays, planes, ...) is written in WORLD coords so
+                          # all frames' plys coexist and mutually align in one viewer scene.
+
+
 def _save_points_ply(path: str, xyz_cam: np.ndarray, rgb: np.ndarray) -> None:
+    if _WORLD_SAVE_POSE is None:
+        return                       # POSELESS frame: skip (a camera-frame ply would misalign the
+                                     # world-coordinate debug scene; nothing useful to overlay)
     if xyz_cam.size == 0:
-        xyz_viewer = np.empty((0, 3), dtype=np.float32)
-        rgb = np.empty((0, 3), dtype=np.uint8)
-    else:
-        xyz_viewer = _camera_to_viewer_zup(xyz_cam.astype(np.float32))
-        rgb = rgb.astype(np.uint8)
-    write_ply_xyzrgb_ascii(path, xyz_viewer, rgb)
+        write_ply_xyzrgb_ascii(path, np.empty((0, 3), np.float32), np.empty((0, 3), np.uint8))
+        return
+    xyz = _cam_to_world(xyz_cam.astype(np.float64), _WORLD_SAVE_POSE).astype(np.float32)
+    write_ply_xyzrgb_ascii(path, xyz, rgb.astype(np.uint8))       # RAW world (map is z-up already)
 
 
 def _make_ray_points(ray: np.ndarray, ray_length: float, ray_samples: int) -> np.ndarray:
@@ -2134,6 +2421,7 @@ def _extract_original_grid_seed_records(
     # grow by ONE grid cell, subtract the mask -> the ring of grid cells JUST OUTSIDE the glass. Else the
     # classic pixel dilate(dilate_steps) & ~mask -> block to grid. Both -> valid, non-far-jump grid cells.
     _grid_ring = bool(getattr(args, "seed_grid_ring", False))
+    _band_sym = bool(getattr(args, "seed_band_symmetric", False))
     _ring_k = np.ones((3, 3), np.uint8)
     _ring_n = max(1, int(getattr(args, "seed_ring_cells", 1)))    # ring THICKNESS in grid cells
     _cell_frac = float(getattr(args, "seed_cell_frac", 0.5))      # cell = "mask" only if >= this covered
@@ -2153,16 +2441,31 @@ def _extract_original_grid_seed_records(
             else:
                 frac_lr = cv2.resize(mask_full.astype(np.float32), (_ghw[1], _ghw[0]), interpolation=cv2.INTER_AREA)
             m_lr = frac_lr >= _cell_frac
-            ring = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool) & (~m_lr)
+            if _band_sym:      # SYMMETRIC band: boundary cells straddling the mask edge (in+out)
+                grown = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool)
+                core = cv2.erode(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool)
+                ring = grown & (~core)
+            else:
+                ring = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool) & (~m_lr)
             return ring & valid_lr & (~jump_far_lr)
-        band = (cv2.dilate(mask_full.astype(np.uint8), outer_kernel, iterations=1).astype(bool)
-                & (~mask_full) & (~jump_far_px))
+        if _band_sym:          # SYMMETRIC pixel band: dilate & ~erode with the SAME kernel
+            band = (cv2.dilate(mask_full.astype(np.uint8), outer_kernel, iterations=1).astype(bool)
+                    & (~cv2.erode(mask_full.astype(np.uint8), outer_kernel, iterations=1).astype(bool))
+                    & (~jump_far_px))
+        else:
+            band = (cv2.dilate(mask_full.astype(np.uint8), outer_kernel, iterations=1).astype(bool)
+                    & (~mask_full) & (~jump_far_px))
         return _block_any_mask(band, ground_cell) & valid_lr & (~jump_far_lr)
 
     def _sel_cells_from_frac(frac_lr):
         # fast path: identical ring rule, frac computed straight from the encoder-res mask
         m_lr = frac_lr >= _cell_frac
-        ring = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool) & (~m_lr)
+        if _band_sym:
+            grown = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool)
+            core = cv2.erode(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool)
+            ring = grown & (~core)
+        else:
+            ring = cv2.dilate(m_lr.astype(np.uint8), _ring_k, iterations=_ring_n).astype(bool) & (~m_lr)
         return ring & valid_lr & (~jump_far_lr)
 
     # One winning seed per grid cell. If multiple masks choose same cell, keep closer point.
@@ -5445,6 +5748,85 @@ def _largest_connected_component(mask: np.ndarray) -> np.ndarray:
     return (labels == k)
 
 
+def _extend_quad_to_full_mask(corners, mask_orig_full, mask_clean_full, W, H,
+                              gap_px=40, band_overlap_frac=0.3, max_extend_m=3.0):
+    """EXTEND-FULL-MASK knob: the solver fits on the LCC-cleaned mask, so mask pieces dropped by
+    the cleaning (mullion / occluder splits the pane into components) leave the placed quad short.
+    Widen the quad laterally so its projection covers those dropped components: the outer columns
+    of accepted components are unprojected onto the ALREADY-solved plane (orientation, depth and
+    fit untouched). Guards, so two separate panes across an opaque pillar are NOT merged:
+    a dropped component counts only if its horizontal gap to the kept component is <= gap_px AND
+    its row band overlaps the kept component's rows by >= band_overlap_frac of the smaller band.
+    Extension per corner is capped at max_extend_m. Returns new (4,3) corners [LT,RT,RB,LB]."""
+    try:
+        c = np.asarray(corners, np.float64)
+        if c.shape != (4, 3):
+            return corners
+        n = np.cross(c[1] - c[0], c[3] - c[0])
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-9:
+            return corners
+        n /= nn
+        d0 = float(c[0] @ n)                       # plane offset (camera rays start at the origin)
+        if abs(d0) < 1e-6:
+            return corners
+        clean = np.asarray(mask_clean_full, bool)
+        orig = np.asarray(mask_orig_full, bool)
+        if clean.shape != orig.shape or not clean.any():
+            return corners
+        ccols = np.where(clean.any(axis=0))[0]
+        crows = np.where(clean.any(axis=1))[0]
+        c0, c1 = int(ccols[0]), int(ccols[-1])
+        r0, r1 = int(crows[0]), int(crows[-1])
+        ch = max(1, r1 - r0 + 1)
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            orig.astype(np.uint8), connectivity=8)
+        uL, uR = float(c0), float(c1)
+        for li in range(1, num):
+            x, y, w, h, area = stats[li]
+            if area < 30:
+                continue
+            if ((labels == li) & clean).any():     # the kept component itself
+                continue
+            if x <= c1 and x + w - 1 >= c0:
+                dgap = 0                           # horizontally overlapping (e.g. above/below)
+            else:
+                dgap = (x - c1) if x > c1 else (c0 - (x + w - 1))
+            if dgap > int(gap_px):
+                continue
+            ov = min(r1, y + h - 1) - max(r0, y) + 1
+            if ov < band_overlap_frac * min(ch, h):
+                continue
+            uL = min(uL, float(x))
+            uR = max(uR, float(x + w - 1))
+        out = c.copy()
+        moved = False
+        for (top_i, bot_i), unew, uold in (((0, 3), uL, float(c0)), ((1, 2), uR, float(c1))):
+            if abs(unew - uold) < 1.5:             # no meaningful extension on this side
+                continue
+            for k in (top_i, bot_i):
+                _, v = _ray_to_pano_uv(c[k] / max(1e-9, float(np.linalg.norm(c[k]))), W, H)
+                ray = _pano_pixel_to_unit_ray_cam(unew, v, W, H).astype(np.float64)
+                den = float(ray @ n)
+                if abs(den) < 1e-6:
+                    continue
+                t = d0 / den
+                if t <= 0.3 or t > 80.0:
+                    continue
+                P = t * ray
+                ext = P - c[k]
+                L = float(np.linalg.norm(ext))
+                if L < 1e-6:
+                    continue
+                if L > max_extend_m:
+                    P = c[k] + ext * (max_extend_m / L)
+                out[k] = P
+                moved = True
+        return out.astype(np.float32) if moved else corners
+    except Exception:
+        return corners
+
+
 def _largest_region_break_links(mask: np.ndarray, open_px: int) -> np.ndarray:
     """Keep the biggest region, but FIRST sever THIN links: erode by open_px (so a bridge <= ~2*open_px
     wide vanishes and separate blobs split), take the largest eroded component, then dilate it back and
@@ -5689,6 +6071,49 @@ def _draw_multicolor_dot(img: np.ndarray, center, radius: int, colors_bgr, conto
     cv2.circle(img, (cx, cy), int(radius), (0, 0, 0), int(contour_thickness), cv2.LINE_AA)  # black contour
 
 
+def _save_mask_bin_crops(frame_dir, frame_id, bgr, big_masks_full, mask_ray_records, args):
+    """MASK BIN visual (the seed-projection bins): ONE full-pano image per FRAME with EVERY big
+    mask's band drawn together -- each SAM mask expanded and shrunk by one grounding cell, the
+    band between the two boundaries drawn as the actual grid BINS (small squares, mask color)
+    with the expanded boundary as a thick colored contour and the shrunk boundary as a thin
+    black contour. File: mask_bins_frameNNNNNN.png (in the frame folder)."""
+    H, W = bgr.shape[:2]
+    CELL = int(getattr(args, "grounding_cell_size", 6))
+    RING = max(1, int(getattr(args, "seed_ring_cells", 1)))
+    vis = bgr.copy()
+    for mask_id, mask in sorted(big_masks_full.items()):
+        m = np.asarray(mask, bool)
+        if not m.any():
+            continue
+        rec = (mask_ray_records or {}).get(int(mask_id))
+        if rec is not None and rec.get("color_rgb") is not None:
+            crgb = np.asarray(rec["color_rgb"], np.uint8).reshape(3)
+            col = (int(crgb[2]), int(crgb[1]), int(crgb[0]))
+        else:
+            col = (0, 220, 255)
+        ch, cw = H // CELL + 1, W // CELL + 1
+        occ = np.zeros((ch, cw), bool)
+        ys, xs = np.where(m)
+        occ[ys // CELL, xs // CELL] = True
+        k = np.ones((2 * RING + 1,) * 2, np.uint8)
+        exp = cv2.dilate(occ.astype(np.uint8), k).astype(bool)
+        shr = cv2.erode(occ.astype(np.uint8), k).astype(bool)
+        ring = exp & ~shr
+        ov = vis.copy()
+        for (cy, cx) in zip(*np.where(ring)):
+            cv2.rectangle(ov, (cx * CELL, cy * CELL), ((cx + 1) * CELL - 1, (cy + 1) * CELL - 1),
+                          col, -1)
+        vis = cv2.addWeighted(ov, 0.55, vis, 0.45, 0)
+        for (cy, cx) in zip(*np.where(ring)):
+            cv2.rectangle(vis, (cx * CELL, cy * CELL), ((cx + 1) * CELL - 1, (cy + 1) * CELL - 1),
+                          col, 1)
+        for grid, thick, gc in ((exp, 2, col), (shr, 1, (0, 0, 0))):
+            gm = cv2.resize(grid.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST)
+            cont, _ = cv2.findContours(gm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(vis, cont, -1, gc, thick)
+    cv2.imwrite(os.path.join(frame_dir, f"mask_bins_frame{frame_id:06d}.png"), vis)
+
+
 def _save_big_mask_debug_image(
     out_path: str,
     bgr: np.ndarray,
@@ -5758,6 +6183,10 @@ def _save_big_mask_debug_image(
                 cv2.putText(vis, "doorway", (max(0, cx - 26), max(30, cy + 20)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2, cv2.LINE_AA)
 
+    # CLEAN MASK MODE (2026-08): the geometric annotations below (edge lines + pixel lengths,
+    # the selected diagonal + its ringed points, the 4 ray landing dots) are DISABLED -- the
+    # overlay shows only the colored mask fill + contour + id label.
+    mask_ray_records = None
     # EDGE LINES + pixel lengths: connect the 4 ray points (TL-TR-BR-BL) and label each edge with its
     # straight-line PIXEL distance, so the vdiff/hdiff (opposite-side length ratios) are visible directly.
     if mask_ray_records is not None:
@@ -5856,10 +6285,229 @@ def _project_pano_xyz_float(
     return u.astype(np.float32), v.astype(np.float32), valid
 
 
+def _save_global_plane_tries_ply(path: str, tracker, pose=None) -> None:
+    """GLOBAL PLANE TRIES, one ply per frame, WORLD coordinates (all frames' plys coexist in one
+    viewer scene): the tracker's SELECTED (winning) planes rendered SOLID in track color + GREEN
+    contour, and quads placed during the PREVIOUS 3 frames that are NOT part of the current
+    global geometry rendered solid GRAY + BLACK contour (older history is dropped)."""
+    gi, gj = tracker.gi, tracker.gj; gk = 3 - gi - gj
+    pts, cols = [], []
+    def _quad(p0, p1, v0, v1):
+        c = np.zeros((4, 3), np.float32)
+        for k, (pp, vv) in enumerate(((p0, v1), (p1, v1), (p1, v0), (p0, v0))):
+            c[k, gi] = pp[gi]; c[k, gj] = pp[gj]; c[k, gk] = vv
+        return c
+    def _edges(cq, n=300):
+        t = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+        return np.concatenate([cq[a][None, :] * (1 - t) + cq[b][None, :] * t
+                               for a, b in ((0, 1), (1, 2), (2, 3), (3, 0))], 0).astype(np.float32)
+    cur_mids = []
+    for tp in tracker.planes:                              # SELECTED: solid color + GREEN contour
+        v0 = float(tp.v0) if tp.v0 is not None else 0.0
+        v1 = float(tp.v1) if tp.v1 is not None else 2.0
+        cq = _quad(np.asarray(tp.p0, np.float32), np.asarray(tp.p1, np.float32), v0, v1)
+        cur_mids.append(0.25 * cq.sum(0))
+        patch = _make_plane_patch_from_quad_corners(cq, 60, 40).astype(np.float32)
+        col = np.array([70, 160, 255], np.uint8)          # ALL planes ONE color: AZURE
+        pts.append(patch); cols.append(np.repeat(col[None, :], len(patch), 0))
+        e = _edges(cq)
+        pts.append(e); cols.append(np.repeat(np.array([[0, 235, 0]], np.uint8), len(e), 0))
+    # gray window: only quads placed during the PREVIOUS 3 frames (distinct frame ids before now)
+    _cur = int(getattr(tracker, "_cur_frame", -1))
+    _hist = getattr(tracker, "placed_hist", [])
+    _prev = sorted({int(f) for (f, _q) in _hist if int(f) < _cur})[-3:]
+    for (_fid, hq) in _hist:                               # NOT-CHOSEN (lost compete): FULL BLACK
+        if int(_fid) not in _prev:
+            continue                                       # outside the 3-frame history window
+        mid = 0.25 * hq.sum(0)
+        if any(np.linalg.norm((m - mid)[[gi, gj]]) < 0.4 for m in cur_mids):
+            continue                                       # matches a selected plane -> skip
+        patch = _make_plane_patch_from_quad_corners(np.asarray(hq, np.float32), 60, 40).astype(np.float32)
+        pts.append(patch); cols.append(np.zeros((len(patch), 3), np.uint8))
+        e = _edges(np.asarray(hq, np.float32))
+        pts.append(e); cols.append(np.zeros((len(e), 3), np.uint8))
+    xyz = np.concatenate(pts, 0) if pts else np.empty((0, 3), np.float32)
+    # WORLD coordinates: write RAW (no cam/viewer swap) so every frame's ply mutually aligns
+    write_ply_xyzrgb_ascii(path, xyz.astype(np.float32),
+                           np.concatenate(cols, 0) if cols else np.empty((0, 3), np.uint8))
+
+
+def _save_pillar_bboxes_ply(path: str, big_idx, seed_records, horiz_by_mask, args,
+                            pose=None) -> None:
+    """Per big mask: the 2 strongest VERTICAL pillars + 1 strongest HORIZONTAL bar, each drawn
+    as a 3D wireframe bounding box around its member seeds, in the mask's seed-point color.
+    Built in the camera frame, WRITTEN in WORLD coordinates (via pose) so all frames' plys
+    coexist in one viewer scene. Vertical pillars: 1.0m ground cells with enough occupied
+    0.1m height layers (same rule as the solver)."""
+    lay_m = float(getattr(args, "clench_layer_m", 0.1))
+    min_lay = int(getattr(args, "clench_min_layers", 6))
+    pts, cols = [], []
+    def _edge(pa, pb, col, n=90):
+        # THICK edge: the center line + a 4-line parallel offset bundle (reads as a fat wire)
+        pa = np.asarray(pa, np.float64); pb = np.asarray(pb, np.float64)
+        d = pb - pa; dn = np.linalg.norm(d)
+        d = d / dn if dn > 1e-9 else np.array([1.0, 0.0, 0.0])
+        u = np.cross(d, [0.0, 1.0, 0.0])
+        if np.linalg.norm(u) < 1e-6:
+            u = np.cross(d, [1.0, 0.0, 0.0])
+        u /= max(np.linalg.norm(u), 1e-9)
+        v = np.cross(d, u)
+        t = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+        seg = (pa[None, :] * (1 - t) + pb[None, :] * t).astype(np.float32)
+        for off in (0.0 * u, 0.02 * u, -0.02 * u, 0.02 * v, -0.02 * v):
+            pts.append(seg + np.asarray(off, np.float32)[None, :])
+            cols.append(np.repeat(np.asarray(col, np.uint8)[None, :], n, 0))
+    def _box(lo, hi, col, n=90, pad=0.12):
+        # STANDOFF: hug the pillar but keep a visible margin (a box drawn exactly on the seeds
+        # reads as a thick stick when scaled up in a viewer)
+        lo = np.asarray(lo, np.float32) - pad; hi = np.asarray(hi, np.float32) + pad
+        c = [np.array([x, y, z], np.float32) for x in (lo[0], hi[0])
+             for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+        E = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
+             (0, 4), (1, 5), (2, 6), (3, 7)]
+        for a, b in E:
+            _edge(c[a], c[b], col, n)
+    def _owns(r, bi):    # SOLVER ownership rule: shared seeds count for EVERY owner mask
+        return bi in [int(x) for x in (r.get("owner_big_idxs") or [r.get("owner_big_idx", -1)])]
+    _drawn_cells = {}    # SHARED pillar cell -> how many owner boxes already drawn there; each
+                         # additional owner's box NESTS slightly larger so every color stays visible
+    for bi in [int(x) for x in (big_idx or [])]:
+        P = np.array([r["pt"] for r in seed_records if _owns(r, bi)],
+                     np.float32).reshape(-1, 3)
+        if not len(P):
+            continue
+        col = next((np.asarray(r["color"], np.uint8) for r in seed_records
+                    if int(r.get("owner_big_idx", -1)) == bi),
+                   next(np.asarray(r["color"], np.uint8) for r in seed_records if _owns(r, bi)))
+        # vertical pillars: SAME validity rules as the SOLVER (layers + fill + min-pts + range +
+        # depth clustering, all read from args) so the boxes shown == the candidates paired
+        _mfill = float(getattr(args, "clench_pillar_min_fill", 0.5))
+        _mpts = int(getattr(args, "clench_pillar_min_pts", 5))
+        _mxz = float(getattr(args, "clench_pillar_max_xz_ext_m", 99.0))
+        _mrng = float(getattr(args, "clench_pillar_max_range_m", 7.0))
+        _dgap = float(getattr(args, "clench_pillar_depth_gap_m", 0.2))
+        ci = np.floor(P[:, 0] / 1.0).astype(np.int64); cj = np.floor(P[:, 2] / 1.0).astype(np.int64)
+        good = []
+        for c in set(zip(ci.tolist(), cj.tolist())):
+            Qc = P[(ci == c[0]) & (cj == c[1])]
+            if _dgap > 0 and len(Qc) > 1:                  # dominant depth cluster (solver rule)
+                _rc = np.hypot(Qc[:, 0], Qc[:, 2])
+                _hb = np.round(_rc / 0.1).astype(np.int64)
+                _vals, _cts = np.unique(_hb, return_counts=True)
+                _keep = np.abs(_rc - float(_vals[int(np.argmax(_cts))]) * 0.1) <= _dgap
+                if _keep.any():
+                    Qc = Qc[_keep]
+            _lyr = np.unique(np.floor(Qc[:, 1] / lay_m).astype(np.int64))
+            _span = int(_lyr.max() - _lyr.min() + 1) if _lyr.size else 0
+            _fill = float(_lyr.size) / float(_span) if _span > 0 else 0.0
+            _xz = float(np.hypot(float(Qc[:, 0].max() - Qc[:, 0].min()),
+                                 float(Qc[:, 2].max() - Qc[:, 2].min()))) if len(Qc) else 0.0
+            _rng = float(np.hypot(Qc[:, 0].mean(), Qc[:, 2].mean())) if len(Qc) else 1e9
+            if (_lyr.size >= min_lay and len(Qc) > _mpts and _fill >= _mfill
+                    and _xz <= _mxz and _rng <= _mrng):
+                good.append((int(_lyr.size), c))
+        good.sort(reverse=True)
+        for _, c in good:                                  # ALL SOLVER-VALID vertical pillars
+            m = (ci == c[0]) & (cj == c[1])
+            Q = P[m]
+            # CLING to the actual rod: refine to the best FINE (0.1m) column inside the cell,
+            # then keep only seeds within a small horizontal radius of that column center.
+            fi = np.floor(Q[:, 0] / lay_m).astype(np.int64)
+            fj = np.floor(Q[:, 2] / lay_m).astype(np.int64)
+            fsc = {}
+            for k2, fc in enumerate(zip(fi.tolist(), fj.tolist())):
+                fsc.setdefault(fc, set()).add(int(np.floor(Q[k2, 1] / lay_m)))
+            fbest = max(fsc.items(), key=lambda kv: len(kv[1]))[0]
+            cx, cz = (fbest[0] + 0.5) * lay_m, (fbest[1] + 0.5) * lay_m
+            near = np.hypot(Q[:, 0] - cx, Q[:, 2] - cz) <= 0.18
+            R_ = Q[near] if near.any() else Q
+            _nprev = _drawn_cells.get(c, 0)
+            _drawn_cells[c] = _nprev + 1
+            _box(R_.min(0), R_.max(0), col, pad=0.12 + 0.07 * _nprev)
+        bars = sorted(horiz_by_mask.get(bi) or [], key=lambda b: -int(b.get("n", 0)))
+        for b in bars[:1]:                                 # 1 strongest horizontal bar (oriented rod bbox)
+            M = np.asarray(b.get("members"), np.float32).reshape(-1, 3)
+            if len(M):
+                # the bar lives at ONE specific height (its 0.1m clench layer): keep only members
+                # inside that slab so the box is a thin slat, not the mask's vertical spread
+                yc = float(np.median(M[:, 1]))             # median: robust to off-slab strays
+                M = M[np.abs(M[:, 1] - yc) <= lay_m]
+                if len(M):
+                    # ORIENTED box along the bar direction: the members are one LINE of dots, so
+                    # only the along-dir extent is real; both cross axes clamp to one 0.1m cell.
+                    u = np.asarray(b.get("dir"), np.float64); u[1] = 0.0
+                    u /= max(np.linalg.norm(u), 1e-9)
+                    v = np.array([-u[2], 0.0, u[0]], np.float64)          # horizontal perpendicular
+                    w = np.array([0.0, 1.0, 0.0], np.float64)             # vertical
+                    ctr = M.mean(0).astype(np.float64); ctr[1] = yc
+                    rel = (M.astype(np.float64) - ctr)
+                    pu = rel @ u
+                    a0 = float(np.percentile(pu, 3)) - 0.12               # same standoff margin
+                    a1 = float(np.percentile(pu, 97)) + 0.12
+                    hv = lay_m / 2.0 + 0.12                               # one fine cell + standoff
+                    corners = [ctr + s * u + t * (hv * v) + r * (hv * w)
+                               for s in (a0, a1) for t in (-1, 1) for r in (-1, 1)]
+                    for ea, eb in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6),
+                                   (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]:
+                        _edge(corners[ea], corners[eb], col)
+    xyz = np.concatenate(pts, 0) if pts else np.empty((0, 3), np.float32)
+    if pose is not None and len(xyz):
+        # WORLD coordinates: write RAW (no cam/viewer swap) so every frame's ply mutually aligns
+        write_ply_xyzrgb_ascii(path, _cam_to_world(xyz.astype(np.float64), pose).astype(np.float32),
+                               np.concatenate(cols, 0))
+    else:
+        _save_points_ply(path, xyz,
+                         np.concatenate(cols, 0) if cols else np.empty((0, 3), np.uint8))
+
+
+def _save_tug_map_ply(path: str, tracker, pose=None) -> None:
+    """The ACCUMULATED floor-vs-seed tug map as a 3D point cloud, WORLD coordinates (all frames'
+    plys coexist in one viewer scene). One point per fine cell (z = that cell's floor height),
+    GREEN = floor-won, PURPLE = seed-won, ORANGE = obstacle; plus the ROBOT PATH in gray with
+    a BLUE start and RED end blob."""
+    fm = float(tracker.map_cell_m); gi, gj = tracker.gi, tracker.gj; gk = 3 - gi - gj
+    sw = float(tracker.seed_floor_weight)
+    fmed = float(np.median(list(tracker.floor_h.values()))) if tracker.floor_h else 0.0
+    pts, cols = [], []
+    for c in set(tracker.tug_floor) | set(tracker.tug_seed) | set(tracker.obst_cells):
+        f = int(tracker.tug_floor.get(c, 0)); s = int(tracker.tug_seed.get(c, 0))
+        if c in tracker.obst_cells:
+            col = (255, 140, 0)                              # ORANGE obstacle (RGB)
+        elif f > sw * s:
+            col = (0, int(np.clip(90 + 12 * (f - sw * s), 90, 235)), 0)   # GREEN floor
+        elif s > 0 or f > 0:
+            col = (200, 60, 200)                             # PURPLE seed-won
+        else:
+            continue
+        p = np.zeros(3, np.float32)
+        p[gi] = (c[0] + 0.5) * fm; p[gj] = (c[1] + 0.5) * fm
+        p[gk] = float(tracker.floor_h.get(c, fmed))
+        pts.append(p); cols.append(col)
+    # robot path (world), gray; endpoints get blue (start) / red (end) blobs
+    _pw = []
+    for (a_, b_, z_) in getattr(tracker, "path", []):
+        p = np.zeros(3, np.float32); p[gi] = a_; p[gj] = b_; p[gk] = z_
+        _pw.append(p)
+    for p in _pw:
+        pts.append(p); cols.append((160, 160, 160))
+    if _pw:
+        rng = np.random.RandomState(2)
+        sph = rng.normal(size=(60, 3)).astype(np.float32)
+        sph /= np.linalg.norm(sph, axis=1, keepdims=True) / 0.12
+        for anchor, col in ((_pw[0], (0, 90, 230)), (_pw[-1], (230, 30, 30))):
+            for o in sph:
+                pts.append(anchor + o); cols.append(col)
+    xyz = np.asarray(pts, np.float32) if pts else np.empty((0, 3), np.float32)
+    # WORLD coordinates: write RAW (no cam/viewer swap) so every frame's ply mutually aligns
+    write_ply_xyzrgb_ascii(path, xyz,
+                           np.asarray(cols, np.uint8) if cols else np.empty((0, 3), np.uint8))
+
+
 def _save_seed_points_ply(path: str, seed_records: List[Dict]) -> None:
     if not seed_records:
         _save_points_ply(path, np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.uint8))
         return
+    # UNIFORM seed size: one point per seed for every mask (no emphasis fattening)
     xyz = np.stack([rec["pt"] for rec in seed_records], axis=0).astype(np.float32)
     rgb = np.stack([rec["color"] for rec in seed_records], axis=0).astype(np.uint8)
     _save_points_ply(path, xyz, rgb)
@@ -6189,7 +6837,8 @@ def _line_cells_g(p0, p1, bin_m, gi, gj):
 
 
 class _TrackedPlane:
-    __slots__ = ("pid", "cells", "apex", "p0", "p1", "seed_count", "survivals", "fixed", "color", "mask",
+    __slots__ = ("geom_frame",
+                 "pid", "cells", "apex", "p0", "p1", "seed_count", "survivals", "fixed", "color", "mask",
                  "v0", "v1", "green_hits", "place_dist", "place_apex", "spill_hits", "last_check_apex",
                  "last_spill", "sweep_Dk", "sweep_state", "sweep_snap",
                  "spill_base", "spill_base_samples")
@@ -6202,6 +6851,8 @@ class _TrackedPlane:
         self.seed_count = int(seed_count); self.survivals = 1; self.fixed = False; self.color = color
         self.mask = int(mask)                                   # mask number that set the CURRENT geometry
         self.v0, self.v1 = (float(vr[0]), float(vr[1])) if vr is not None else (None, None)   # world height range
+        self.geom_frame = -1           # frame id that produced the CURRENT geometry (set by the tracker)
+
         self.green_hits = 0            # consecutive IN-RANGE frames failing the green-floor test
         self.place_dist = self._dist(apex)   # robot->plane distance AT placement (eviction uses same range)
         self.place_apex = np.asarray(apex, np.float64).copy()   # robot world pos at placement (baseline)
@@ -6359,6 +7010,11 @@ class _PlaneTracker:
         # evict/replace debug snapshot PLYs go here ONLY when --track-save-evict-snap is set (off for eval)
         self.sweep_dump_dir = (str(getattr(args, "out_dir", "") or "")
                                if bool(getattr(args, "track_save_evict_snap", False)) else "")
+        # per-SPILL visual tracks (one subfolder per spilling plane; every judged tug check dumps
+        # robot/rays/plane plys in that frame's CAMERA frame + the 2D reproject png) -- debug runs only
+        self.spill_track_dir = (os.path.join(str(getattr(args, "out_dir", "")), "spill_tracks")
+                                if (getattr(args, "out_dir", "") and
+                                    not bool(getattr(args, "save_minimal", False))) else "")
         self.spill_thresh = float(getattr(args, "track_spill_thresh", 0.45))       # frac on non-glass -> hit
         self.spill_persist = int(getattr(args, "track_spill_persist", 3))          # consecutive hits -> evict
         self.spill_baseline_min = float(getattr(args, "track_spill_baseline_min_m", 0.4))  # robot must move this
@@ -6394,10 +7050,10 @@ class _PlaneTracker:
         self.seed_floor_weight = float(getattr(args, "track_seed_floor_weight", 1.0))  # 1 seed cancels N floor
         self.seed_dilate = int(getattr(args, "track_seed_dilate", 1))  # spread seed +1 out this many cell rings
         # BOUNDED MUTUAL TUG: each counter is clamped to [0, tug_max]; the OPPOSITE evidence decrements it.
-        # With tug_max=3 a fully-committed cell needs 2 consecutive opposite hits to flip (f3/s0 -> f1/s2
-        # crosses floor<seed only on the 2nd seed hit, and vice-versa). Keeps the map responsive: no cell
-        # can build an insurmountable lead, so floor can always reclaim a stale seed cell within a few hits.
-        self.tug_max = int(getattr(args, "track_tug_max", 3))
+        # With tug_max=2 a committed cell's lead is one hit shallower than the old 3: opposite
+        # evidence flips it a frame sooner, so floor reclaims stale seed cells (and vice versa)
+        # faster at slightly less hysteresis. (Ablation campaign pins the old 3 via CLI.)
+        self.tug_max = int(getattr(args, "track_tug_max", 2))
         self.tug_floor = {}         # fine (i,j) -> floor tug, clamped [0, tug_max]
         self.tug_seed = {}          # fine (i,j) -> seed/plane tug, clamped [0, tug_max]
         # FRESHNESS ledger (2026-08-21): the green cut must judge CURRENT evidence, not history.
@@ -6421,6 +7077,7 @@ class _PlaneTracker:
         self._frame_seed_cells_fine = set()               # fine cells with fresh seeds THIS frame
         self._frame_seed_h_fine = {}                       # fine cell -> lowest seed height this frame
         self.path = []                                    # robot trace: (ground_a, ground_b, height) per frame
+        self.placed_hist = []                             # every per-frame PLACED quad (frame_id, world 4x3)
         self.fix_after = int(getattr(args, "track_fix_after", 0))   # 0 = NEVER fix: planes always compete
         # Per-track gate diagnostics ({gates ...} in the log) are pure overhead in the live path -- only
         # build them when track_debug is set (the batch turns it on to explain merges; the node leaves off).
@@ -6564,6 +7221,7 @@ class _PlaneTracker:
         self._pid += 1
         tp = _TrackedPlane(self._pid, cells, apex, q0, q1, seed_count, self._new_color(), mask, vr=vr)
         tp.survivals = 0
+        tp.geom_frame = int(getattr(self, "_cur_frame", -1))
         self.planes.append(tp)
         return tp
 
@@ -6632,6 +7290,7 @@ class _PlaneTracker:
             except Exception:
                 pass
             tp.adopt(cells, apex, p0, p1, seed_count, mask, vr=vr)
+            tp.geom_frame = int(getattr(self, "_cur_frame", -1))
             tp.survivals = 1; self._seen.add(tp.pid)
             self._reseeded.add(tp.pid)                          # adopted a FRESH detection -> re-observed
             return vs, rule, int(seed_count), int(tp_sc), f"REPLACE#{tp.pid} win=1"
@@ -6893,16 +7552,21 @@ class _PlaneTracker:
 
     def update_from_frame(self, clench_by_mask, seed_records, pose, mask_ray_records=None,
                           floor_cam=None, scene_cam=None, floor_world=None, obst_world=None,
-                          glass_mask=None, scene_depth=None, img_wh=None, pano_offset=1.0):
+                          glass_mask=None, scene_depth=None, img_wh=None, pano_offset=1.0,
+                          frame_id=-1, rgb_bgr=None):
         """Transform this frame's seeds + placed planes to WORLD (via pose) and integrate.
         Green-floor evidence for TRACK PRUNING comes from ONE of two sources:
         - floor_world / obst_world (WORLD frame, THIS FRAME's floor/obstacle points -- from the SAM3
           'floor' mask projected onto the cloud): the per-cell seed-vs-floor TUG path.
         - floor_cam (accumulated near-camera floor, camera frame) + scene_cam: the legacy camera/DA2
           path with seed-contest + occupancy filters + 3-strike cell fixing (batch replays)."""
+        self._upd_t0 = time.perf_counter()    # start of update -> evict-phase split timing
+        self._cur_frame = int(frame_id)       # stamped onto any track whose geometry this frame sets
+        self._cur_rgb = rgb_bgr               # this frame's pano (BGR) -- spill-track reproject pngs
         self._seen = set()                    # tracks that WON a competition this frame (win counted once)
         self._reseeded = set()                # tracks RE-OBSERVED this frame (same-wall win) -> tug credit
         self._spill_debug = {}                # per-plane reprojection-spill diagnostics (for the panel)
+        self._compete_vis = []                # per-placed-plane compete outcome (for the merged top-down)
         self.accumulate_seeds(seed_records, pose)     # world seed-count map (also sets ground axes)
         bm = self.bin_m; gi, gj = self.gi, self.gj
         apex_w = _cam_to_world(np.zeros((1, 3), np.float32), pose)[0]   # camera world position = ray apex
@@ -6974,6 +7638,17 @@ class _PlaneTracker:
                 continue
             qual, vs, drule, snew, strk, result, diag = self.integrate(
                 cells, apex_w, w[0], w[1], sc, int(bi), vr=vr)
+            # per-placed-plane compete record for the merged top-down panel: the WORLD ground line,
+            # whether the incoming plane LOST (track defended), and the seed counts of both sides
+            _pid_c = None
+            if isinstance(vs, str) and "#" in vs:
+                try: _pid_c = int(vs.split("#")[1])
+                except Exception: _pid_c = None
+            self._compete_vis.append({
+                "w0": np.asarray(w[0], np.float64).copy(), "w1": np.asarray(w[1], np.float64).copy(),
+                "mask": int(bi), "snew": int(snew),
+                "strk": (None if strk is None else int(strk)), "pid": _pid_c,
+                "lost": str(result).startswith(("DEFEND", "LOSE"))})
             if trim_m > 0.05:
                 result += f" (trim {trim_m:.1f}m unobserved)"
             if mclamp_m > 0.05:
@@ -7058,15 +7733,20 @@ class _PlaneTracker:
             elif self.obst_from_scene and scene_cam is not None and len(scene_cam) and self.floor_h:
                 # FALLBACK (off by default): scene-cloud occupancy. Camera-relative -> only as good as
                 # the per-frame pose; prefer the registered obst_world above. Points standing
-                # [0.2, 2.0]m ABOVE the local floor height are obstacle structure.
-                Sc = _cam_to_world(np.asarray(scene_cam, np.float32), pose)
-                fmed = float(np.median(list(self.floor_h.values())))   # reference floor level (world gk)
-                dz = Sc[:, gk] - fmed
+                # [0.2, 2.0]m above the floor of their OWN cell are obstacle structure -- the base is
+                # PER-CELL (accumulated floor_h), not a global median, so floor-height drift across
+                # the session cannot turn distant floor into obstacle.
+                Sc = _cam_to_world(np.asarray(scene_cam, np.float32), pose)[::3]
+                fmed = float(np.median(list(self.floor_h.values())))   # fallback where no cell floor known
+                ki = np.floor(Sc[:, gi] / mk).astype(np.int64)
+                kj = np.floor(Sc[:, gj] / mk).astype(np.int64)
+                fh = self.floor_h
+                base = np.array([fh.get(c, fmed) for c in zip(ki.tolist(), kj.tolist())], np.float64)
+                dz = Sc[:, gk] - base
                 em = (dz > self.obst_min_h) & (dz < self.obst_max_h)
                 if em.any():
-                    E = Sc[em]
-                    self.obst_cells |= set(zip(np.floor(E[:, gi] / mk).astype(np.int64).tolist(),
-                                               np.floor(E[:, gj] / mk).astype(np.int64).tolist()))
+                    self.obst_cells |= {c for c in zip(ki[em].tolist(), kj[em].tolist())
+                                        if self.tug_seed.get(c, 0) == 0}
             # GREEN = floor-dominant, non-obstacle cells (the floor set the green-trim uses). ONLY when
             # the global floor check is on; off -> no green cells, so no floor-based trim/eviction.
             if self.floor_check:
@@ -7169,11 +7849,19 @@ class _PlaneTracker:
                                     f"wall-fixed={nwf} floor-fixed={nff}")
                 except Exception as e:
                     logs.append(f"          . whygreen failed: {e}")
+        _t_ground = time.perf_counter()
         logs += self.prune_tracks(green_w, apex_w=apex_w, green_cells=green_cells)
+        _t_spill = time.perf_counter()
         if (self.reproject_evict or self.sweep_evict or self.spill_log) \
                 and glass_mask is not None and img_wh is not None:
             logs += self._reproject_spill_prune(pose, apex_w, glass_mask, scene_cam,
                                                 int(img_wh[0]), int(img_wh[1]), float(pano_offset))
+        # evict-phase split (merge = everything before ground evict) so the node can print where
+        # the global_map cost lives -> decides parallel(spill||ground) vs pipeline-behind-GPU.
+        _t_end = time.perf_counter()
+        self._evict_split = (max(0.0, _t_ground - self._upd_t0),   # merge + accumulate + floor tug
+                             _t_spill - _t_ground,                 # ground evict (prune_tracks)
+                             _t_end - _t_spill)                    # spill evict (reproject prune)
         if getattr(self, "doorway_trim", False):   # OFF by default (user-removed 2026-08): phantom
             logs += self._trim_planes_at_doorways()   # doorway locks were slicing real panes
         if getattr(self, "floor_evict", True):
@@ -7449,6 +8137,7 @@ class _PlaneTracker:
                                          "color": tp.color, "mask": tp.mask, "evicted": False,
                                          "p0": tp.p0.copy(), "p1": tp.p1.copy()}
             removed = False
+            _st = "CHECK"                                  # spill-track status label for this check
             # Current robot->plane distance. Beyond spill_dist_max the plane is too far to compare
             # reliably (few px, shallow parallax) -> NO spill comparison out there.
             cur_dist = float(np.linalg.norm(np.asarray(apex_w, np.float64) - 0.5 * (tp.p0 + tp.p1)))
@@ -7484,13 +8173,14 @@ class _PlaneTracker:
                 if spill >= self.spill_hard_frac:
                     logs.append(f"  PRUNE #{tp.pid} m{tp.mask}: SPILL-HARD (spill {spill*100:.0f}% >= "
                                 f"{self.spill_hard_frac*100:.0f}%, direct evict -- no calibrate/tug)")
-                    removed = True; self._spill_debug[tp.pid]["evicted"] = True
+                    removed = True; self._spill_debug[tp.pid]["evicted"] = True; _st = "EVICT-HARD"
                 elif len(tp.spill_base_samples) < self.spill_base_n:
                     # CALIBRATE this plane's OWN baseline spill (its SAM under-segmentation floor):
                     # a correctly-placed plane still spills a bit because the mask is smaller than the
                     # glass. The first few well-observed checks fix that floor; NO tug during calibration.
                     tp.spill_base_samples.append(spill)
                     tp.spill_base = float(np.median(tp.spill_base_samples))
+                    _st = f"CALIB {len(tp.spill_base_samples)}/{self.spill_base_n}"
                 else:
                     # tug on spill ABOVE this plane's own floor -> a correct plane stays ~0 (never
                     # evicts); a drifting plane climbs well above its floor. Compare to the PREVIOUS
@@ -7505,11 +8195,12 @@ class _PlaneTracker:
                     elif eff < prev - eps:
                         tp.spill_hits = max(0, tp.spill_hits - 1); delta = -1   # fell -> pull back (min 0)
                     tp.last_spill = eff
+                    _st = f"TUG{'+1' if delta > 0 else '-1' if delta < 0 else '=0'} {tp.spill_hits}/{self.spill_persist}"
                     if tp.spill_hits >= self.spill_persist:
                         logs.append(f"  PRUNE #{tp.pid} m{tp.mask}: SPILL-TUG {tp.spill_hits}/"
                                     f"{self.spill_persist} (spill {spill*100:.0f}%, base "
                                     f"{tp.spill_base*100:.0f}%, excess {eff*100:.0f}%)")
-                        removed = True; self._spill_debug[tp.pid]["evicted"] = True
+                        removed = True; self._spill_debug[tp.pid]["evicted"] = True; _st = "EVICT-TUG"
                     elif delta:
                         logs.append(f"  SPILL-TUG #{tp.pid} m{tp.mask}: {'+' if delta>0 else '-'}1 -> "
                                     f"{tp.spill_hits}/{self.spill_persist} (spill {spill*100:.0f}%, "
@@ -7525,6 +8216,7 @@ class _PlaneTracker:
                                 f"(winner d{sweep_info['winner']:+g}m, evidence {sweep_info['lam']:.1f})")
                     removed = True
                     self._spill_debug[tp.pid]["evicted"] = True
+                    _st = "EVICT-SWEEP"
                     # SNAPSHOT (only with --track-save-evict-snap): evicted plane + scene + robot ply
                     try:
                         import os as _os
@@ -7546,6 +8238,15 @@ class _PlaneTracker:
                             np.concatenate(parts), np.concatenate(cols).astype(np.uint8))
                     except Exception as _e:
                         logs.append(f"    (sweep-evict snapshot failed: {_e})")
+            # ── PER-SPILL VISUAL TRACK: one subfolder per spilling plane; every judged check dumps
+            #    robot/rays/plane plys (this frame's CAMERA frame -> overlays scene_cloud_frameNNNNNN
+            #    directly) + the 2D reproject png. Starts once a plane actually spills. ──
+            if self.spill_track_dir and _why == "":
+                try:
+                    self._dump_spill_track(tp, spill, G, vis, gm[vi, ui], u, v, gm, W, H,
+                                           _st, removed, apex_w)
+                except Exception as _e:
+                    logs.append(f"    (spill-track dump failed: {_e})")
             if self.spill_log:
                 try:
                     import json as _json
@@ -7574,6 +8275,73 @@ class _PlaneTracker:
         self.planes = keep
         self._spill_log_ctr += 1
         return logs
+
+    def _dump_spill_track(self, tp, spill, G, vis, inm_all, u, v, gm, W, H, status, removed,
+                          apex_w):
+        """One spill's tug history as viewer-ready artifacts. Subfolder pid/mask; per judged check
+        (named by FRAME id), everything in WORLD coordinates so all checks of a spill -- robot
+        positions included -- coexist in one viewer scene:
+          fNNNNNN_spill.ply  ONE combined ply: plane samples (GREEN in-mask / RED spill) +
+                             the 4 QUAD rays robot->plane corners (YELLOW) + robot blob (MAGENTA)
+          fNNNNNN_reproject.png  pano + mask contour (yellow) + sample dots + status text
+          track.txt          one line per check (spill/base/hits/status)
+        Recording starts once the plane actually spills (or is evicted); then every check is kept."""
+        import os as _os
+        d = _os.path.join(self.spill_track_dir, f"pid{int(tp.pid):03d}_m{int(tp.mask)}")
+        started = _os.path.isdir(d)
+        if not (started or removed or tp.spill_hits > 0 or spill >= self.spill_tug_start
+                or spill >= 0.02):
+            return
+        _os.makedirs(d, exist_ok=True)
+        fid = int(getattr(self, "_cur_frame", -1))
+        parts, cols = [], []
+        Pv = np.asarray(G, np.float32).reshape(-1, 3)[vis]           # visible samples, WORLD frame
+        im = np.asarray(inm_all, bool)[vis]
+        GREEN = np.array([40, 220, 60], np.uint8); RED = np.array([255, 45, 45], np.uint8)
+        colp = np.where(im[:, None], GREEN[None, :], RED[None, :]).astype(np.uint8)
+        parts.append(Pv); cols.append(colp)
+        # the 4 QUAD rays: robot -> the plane's 4 world corners (not all over the plane)
+        gi, gj = self.gi, self.gj; gk = 3 - gi - gj
+        v0 = float(tp.v0) if tp.v0 is not None else 0.0
+        v1 = float(tp.v1) if tp.v1 is not None else 2.0
+        ap = np.asarray(apex_w, np.float32).reshape(3)
+        t = np.linspace(0.02, 1.0, 120, dtype=np.float32)[:, None]
+        for pp, vv in ((tp.p0, v0), (tp.p0, v1), (tp.p1, v0), (tp.p1, v1)):
+            cn = np.zeros(3, np.float32)
+            cn[gi] = pp[gi]; cn[gj] = pp[gj]; cn[gk] = vv
+            seg = ap[None, :] * (1 - t) + cn[None, :] * t
+            parts.append(seg.astype(np.float32))
+            cols.append(np.tile(np.array([255, 220, 0], np.uint8), (len(seg), 1)))   # YELLOW
+        # robot blob at this check's WORLD position
+        sph = np.random.default_rng(0).normal(size=(150, 3)).astype(np.float32)
+        sph = 0.10 * sph / np.maximum(np.linalg.norm(sph, axis=1, keepdims=True), 1e-9)
+        parts.append(ap[None, :] + sph)
+        cols.append(np.tile(np.array([255, 40, 220], np.uint8), (len(sph), 1)))      # MAGENTA
+        # WORLD coordinates: write RAW (no cam/viewer swap) so all checks mutually align
+        write_ply_xyzrgb_ascii(_os.path.join(d, f"f{fid:06d}_spill.ply"),
+                               np.concatenate(parts, 0).astype(np.float32),
+                               np.concatenate(cols, 0).astype(np.uint8))
+        # 2D reproject png: pano + YELLOW mask contour + sample dots + status line
+        img = (self._cur_rgb.copy() if getattr(self, "_cur_rgb", None) is not None
+               else np.zeros((H, W, 3), np.uint8))
+        cnts, _ = cv2.findContours(np.asarray(gm, np.uint8), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(img, cnts, -1, (0, 255, 255), 2)
+        uu = np.clip(u[vis], 0, W - 1).astype(int); vv = np.clip(v[vis], 0, H - 1).astype(int)
+        for k in range(len(uu)):                    # BGR dots: green in-mask, red spill
+            cv2.circle(img, (int(uu[k]), int(vv[k])), 3,
+                       (60, 220, 40) if im[k] else (45, 45, 255), -1)
+        txt = (f"f{fid:06d}  pid{tp.pid} m{tp.mask}  spill {spill*100:.0f}%  "
+               f"base {tp.spill_base*100:.0f}%  hits {tp.spill_hits}/{self.spill_persist}  {status}")
+        cv2.putText(img, txt, (8, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(img, txt, (8, H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (60, 255, 60) if not removed else (60, 60, 255), 1, cv2.LINE_AA)
+        cv2.imwrite(_os.path.join(d, f"f{fid:06d}_reproject.png"), img)
+        with open(_os.path.join(d, "track.txt"), "a") as f:
+            f.write(f"f{fid:06d}  spill={spill:.3f}  base={tp.spill_base:.3f}  "
+                    f"hits={tp.spill_hits}/{self.spill_persist}  {status}"
+                    f"{'  <-- EVICTED' if removed else ''}\n")
 
     def prune_tracks(self, green_floor_w, apex_w=None, green_cells=None):
         """Incremental global-track pruning, run once per frame:
@@ -7808,6 +8576,7 @@ class _PlaneTracker:
                 nt = _TrackedPlane(self._pid, qc, tp.apex, q0, q1, self._cell_seed(qc),
                                    tp.color, tp.mask, vr=(tp.v0, tp.v1))
                 nt.survivals = tp.survivals; nt.fixed = tp.fixed
+                nt.geom_frame = tp.geom_frame
                 out.append(nt)
             logs.append(f"  DOOR-TRIM #{tp.pid} m{tp.mask}: cut {cut:.1f}m over doorway "
                         f"({len(runs)} span(s) kept)")
@@ -7878,6 +8647,7 @@ class _PlaneTracker:
                 nt = _TrackedPlane(self._pid, qc, tp.apex, q0, q1, self._cell_seed(qc),
                                    tp.color, tp.mask, vr=(tp.v0, tp.v1))
                 nt.survivals = tp.survivals; nt.fixed = tp.fixed
+                nt.geom_frame = tp.geom_frame
                 out.append(nt)
             logs.append(f"  GREEN-TRIM #{tp.pid} m{tp.mask}: cut {cut:.1f}m over green floor "
                         f"({len(runs)} span(s) kept)")
@@ -7949,11 +8719,16 @@ def _render_global_floor_map(map_snap, tracks, max_px=2000):
         else:
             continue
         cv2.rectangle(vis, (u, v), (u + cpx, v + cpx), col, -1)
-    if len(path) > 1:                                       # robot path + current position
+    if len(path) > 1:                                       # robot path: gray, drawn HEAVY
         pl = np.asarray([_uv(p[0], p[1]) for p in path], np.int32)
-        cv2.polylines(vis, [pl], False, (130, 130, 130), 1, cv2.LINE_AA)
-    if path:
-        cv2.circle(vis, _uv(path[-1][0], path[-1][1]), 4, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.polylines(vis, [pl], False, (150, 150, 150), 3, cv2.LINE_AA)
+    if path:                                                # START = BLUE dot, END = RED dot
+        su, sv = _uv(path[0][0], path[0][1])
+        eu, ev = _uv(path[-1][0], path[-1][1])
+        cv2.circle(vis, (su, sv), 9, (230, 90, 0), -1, cv2.LINE_AA)
+        cv2.circle(vis, (su, sv), 9, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.circle(vis, (eu, ev), 9, (0, 0, 235), -1, cv2.LINE_AA)
+        cv2.circle(vis, (eu, ev), 9, (255, 255, 255), 2, cv2.LINE_AA)
     for (_apex, _p0, _p1, _c, _fx, _m) in _tk:              # global plane tracks
         ua = _uv(float(_p0[gi]), float(_p0[gj])); ub = _uv(float(_p1[gi]), float(_p1[gj]))
         col = (int(_c[0]), int(_c[1]), int(_c[2]))
@@ -7984,7 +8759,7 @@ def _render_floor_grid_planes(floor_xyz, seed_pts, scene_xyz, plane_lines_cam, a
     size = int(getattr(args, "topdown_size", 900))
     cell = float(getattr(args, "floor_grid_cell_m", 0.10))
     F = np.asarray(floor_xyz, np.float32).reshape(-1, 3) if floor_xyz is not None else np.empty((0, 3), np.float32)
-    vis = np.full((size, size, 3), 22, np.uint8)
+    vis = np.full((size, size, 3), 255, np.uint8)           # WHITE background (merge/absorb view)
     FONT = cv2.FONT_HERSHEY_SIMPLEX
     if F.shape[0]:
         max_m = float(np.clip(np.percentile(np.hypot(F[:, 0], F[:, 2]), 97) * 1.1, 3.0,
@@ -8040,22 +8815,24 @@ def _render_floor_grid_planes(floor_xyz, seed_pts, scene_xyz, plane_lines_cam, a
         cv2.circle(vis, (cx, cy), int(round(r * scale)), (60, 60, 60), 1, cv2.LINE_AA)
     cv2.line(vis, (0, cy), (size, cy), (55, 55, 55), 1)
     cv2.line(vis, (cx, 0), (cx, size), (55, 55, 55), 1)
-    cv2.circle(vis, (cx, cy), 5, (255, 255, 255), -1, cv2.LINE_AA)
+    cv2.circle(vis, (cx, cy), 5, (255, 255, 255), -1, cv2.LINE_AA)   # camera dot (black ring on white)
+    cv2.circle(vis, (cx, cy), 5, (0, 0, 0), 1, cv2.LINE_AA)
     for _ln in (plane_lines_cam or []):                   # GLOBAL planes on top
         a, b, colp, fixed = _ln[:4]
         cv2.line(vis, to_px(a[0], a[1]), to_px(b[0], b[1]), colp, 4 if fixed else 2, cv2.LINE_AA)
         if len(_ln) > 4 and _ln[4]:
             mp = to_px(0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
             cv2.putText(vis, str(_ln[4]), (mp[0] + 4, mp[1] - 4), FONT, 0.42, (0, 0, 255), 1, cv2.LINE_AA)
-    cv2.putText(vis, title, (14, 24), FONT, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(vis, title, (14, 28), FONT, 0.72, (0, 0, 0), 2, cv2.LINE_AA)
     cv2.putText(vis, "GREEN=floor (bright=dense)  PURPLE=seed cancels floor  ORANGE=obstacle on floor",
-                (14, 44), FONT, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+                (14, 44), FONT, 0.45, (80, 80, 80), 1, cv2.LINE_AA)
     return vis
 
 
 def _render_topdown_cam_view(scene_cam, seed_nums_cam, plane_lines_cam, args, title, ray_sets=None,
                              floor_nums_cam=None,
-                             grid_lines_cam=None, mark_cells_cam=None, pillar_cells_cam=None):
+                             grid_lines_cam=None, mark_cells_cam=None, pillar_cells_cam=None,
+                             compete_circle=None, max_m_override=None, point_labels=None):
     """Camera-CENTERED top-down (X right/Z fwd), dark bg + range rings + cloud dots (topdown_clench
     look). Draws plane LINES (already in camera XZ) + seed-count numbers (camera XZ), clipped to the
     view radius. seed_nums_cam: [(x, z, count)]; plane_lines_cam: [((ax,az),(bx,bz), color, fixed)].
@@ -8069,29 +8846,32 @@ def _render_topdown_cam_view(scene_cam, seed_nums_cam, plane_lines_cam, args, ti
     base = s if s.shape[0] else np.array([[0, 0, 3]], np.float32)
     max_range = float(getattr(args, "topdown_max_range_m", 12.0))
     max_m = float(np.clip(float(np.percentile(np.hypot(base[:, 0], base[:, 2]), 95)) * 1.15, 3.0, max_range))
+    if max_m_override is not None:                      # GLOBAL whole-map view: fixed extent
+        max_m = float(max_m_override)
     cx = cy = size // 2
     scale = (size * 0.5 - 24) / max(max_m, 1e-3)
-    vis = np.full((size, size, 3), 22, np.uint8)
+    vis = np.full((size, size, 3), 255, np.uint8)           # WHITE background
 
     def to_px(x, z):
         return int(round(cx + x * scale)), int(round(cy - z * scale))
 
+    # WHITE-bg palette: light grays for backdrop structure so colored lines/labels pop
     for r in range(1, int(np.floor(max_m)) + 1):
-        cv2.circle(vis, (cx, cy), int(round(r * scale)), (48, 48, 48), 1, cv2.LINE_AA)
-    cv2.line(vis, (0, cy), (size, cy), (45, 45, 45), 1)
-    cv2.line(vis, (cx, 0), (cx, size), (45, 45, 45), 1)
+        cv2.circle(vis, (cx, cy), int(round(r * scale)), (205, 205, 205), 1, cv2.LINE_AA)
+    cv2.line(vis, (0, cy), (size, cy), (185, 185, 185), 1)
+    cv2.line(vis, (cx, 0), (cx, size), (185, 185, 185), 1)
     if s.shape[0]:
         px = np.round(cx + s[:, 0] * scale).astype(np.int64); py = np.round(cy - s[:, 2] * scale).astype(np.int64)
         inb = (px >= 0) & (px < size) & (py >= 0) & (py < size)
-        vis[py[inb], px[inb]] = (70, 70, 70)
+        vis[py[inb], px[inb]] = (150, 150, 150)                  # scene cloud: medium gray
     if grid_lines_cam is not None:                               # WORLD pillar grid (projected to cam XZ)
         for (g0, g1) in grid_lines_cam:
-            cv2.line(vis, to_px(g0[0], g0[1]), to_px(g1[0], g1[1]), (60, 60, 60), 1, cv2.LINE_AA)
+            cv2.line(vis, to_px(g0[0], g0[1]), to_px(g1[0], g1[1]), (215, 215, 215), 1, cv2.LINE_AA)
     else:                                                        # fallback: camera-aligned grid
         kmax = int(np.ceil(max_m / bin_m)) + 1
         for k in range(-kmax, kmax + 1):
-            xp, _ = to_px(k * bin_m, 0.0); cv2.line(vis, (xp, 0), (xp, size), (40, 40, 40), 1)
-            _, yp = to_px(0.0, k * bin_m); cv2.line(vis, (0, yp), (size, yp), (40, 40, 40), 1)
+            xp, _ = to_px(k * bin_m, 0.0); cv2.line(vis, (xp, 0), (xp, size), (225, 225, 225), 1)
+            _, yp = to_px(0.0, k * bin_m); cv2.line(vis, (0, yp), (size, yp), (225, 225, 225), 1)
 
     if mark_cells_cam:                                           # DOORWAY-locked cells (filled, semi-transparent red)
         half = 0.5 * bin_m
@@ -8114,27 +8894,119 @@ def _render_topdown_cam_view(scene_cam, seed_nums_cam, plane_lines_cam, args, ti
     for _ln in plane_lines_cam:                                  # planes as coloured lines (+opt label)
         a, b, col, fixed = _ln[:4]
         label = _ln[4] if len(_ln) > 4 else None
-        cv2.line(vis, to_px(a[0], a[1]), to_px(b[0], b[1]), col, 4 if fixed else 2, cv2.LINE_AA)
-        if label:                                                # mask number in small RED text by the line
+        dotted = bool(_ln[5]) if len(_ln) > 5 else False
+        if dotted:                                               # LOST-compete plane: dotted line (DENSE)
+            pa = np.asarray(to_px(a[0], a[1]), np.float64); pb = np.asarray(to_px(b[0], b[1]), np.float64)
+            nseg = max(2, int(np.linalg.norm(pb - pa) / 5.0))
+            for k in range(0, nseg, 2):
+                q0 = pa + (pb - pa) * (k / nseg); q1 = pa + (pb - pa) * (min(k + 1, nseg) / nseg)
+                cv2.line(vis, (int(q0[0]), int(q0[1])), (int(q1[0]), int(q1[1])), col, 2, cv2.LINE_AA)
+        else:
+            cv2.line(vis, to_px(a[0], a[1]), to_px(b[0], b[1]), col, 4 if fixed else 2, cv2.LINE_AA)
+        if label:                                                # provenance/mask label in RED by the line
             mp = to_px(0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
-            cv2.putText(vis, str(label), (mp[0] + 4, mp[1] - 4), FONT, 0.42, (0, 0, 255), 1, cv2.LINE_AA)
-    if int(bin_m * scale) >= 14:                                  # seed numbers, only those in view
+            cv2.putText(vis, str(label), (mp[0] + 4, mp[1] - 4), FONT, 0.62, (0, 0, 255), 2, cv2.LINE_AA)
+    if int(bin_m * scale) >= 14 or max_m_override is not None:    # seed numbers, only those in view
         for (x, z, cnt) in (floor_nums_cam or []):        # GREEN = accumulated FLOOR count per cell
             p = to_px(x, z)
             if 0 <= p[0] < size and 0 <= p[1] < size:
                 _ct = f"{cnt/1000.0:.1f}k" if cnt >= 1000 else f"{int(cnt)}"   # compact: 1349 -> 1.3k
-                cv2.putText(vis, _ct, (p[0] - 6, p[1] + 16), FONT, 0.4, (0, 220, 0), 1, cv2.LINE_AA)
+                cv2.putText(vis, _ct, (p[0] - 6, p[1] + 16), FONT, 0.4, (0, 150, 0), 1, cv2.LINE_AA)
         for (x, z, cnt) in seed_nums_cam:
             if abs(x) <= max_m and abs(z) <= max_m:
                 p = to_px(x, z)
-                cv2.putText(vis, f"{int(cnt)}", (p[0] - 6, p[1] + 5), FONT, 0.4, (255, 220, 0), 1, cv2.LINE_AA)
+                cv2.putText(vis, f"{int(cnt)}", (p[0] - 6, p[1] + 5), FONT, 0.4, (200, 90, 0), 1, cv2.LINE_AA)
 
-    cv2.putText(vis, title, (14, 24), FONT, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+    _circles = compete_circle if isinstance(compete_circle, list) else \
+               ([compete_circle] if compete_circle is not None else [])
+    for _cc1 in _circles:                        # highlighted competitions: YELLOW circles, no text
+        _ccx, _ccz, _crm = _cc1[0], _cc1[1], _cc1[2]
+        _cp = to_px(_ccx, _ccz)
+        _rp = max(18, int(round(_crm * scale)))
+        cv2.circle(vis, _cp, _rp, (0, 215, 255), 3, cv2.LINE_AA)     # yellow (thick, reads on white)
     return vis
 
 
+def _render_global_topdown_planes(tracker, cvis, frame_id, args, compete_world=None,
+                                  scene_world=None, compete_sel=None):
+    """GLOBAL (world-frame, whole-map) version of the plane compete/absorb top-down, rendered in
+    the SAME style as the per-frame panel (scene cloud backdrop, world grid, seed counts, rays):
+    every global plane in its OWN track color (t<frame> label), this frame's in-compete losers
+    RED dotted, ONE circled competition, WHITE background. Composed by shifting all WORLD ground
+    coordinates to the map center and reusing _render_topdown_cam_view with a fixed extent."""
+    gi, gj = tracker.gi, tracker.gj
+    ends = [tp.p0 for tp in tracker.planes] + [tp.p1 for tp in tracker.planes]
+    ends += [e["w0"] for e in (cvis or []) if e.get("lost")]
+    ends += [e["w1"] for e in (cvis or []) if e.get("lost")]
+    if not ends:
+        return np.full((int(getattr(args, "topdown_size", 900)),) * 2 + (3,), 255, np.uint8)
+    E2 = np.array([[float(p[gi]), float(p[gj])] for p in ends], np.float64)
+    c0 = 0.5 * (E2.min(0) + E2.max(0))                     # map center (ground)
+    ext = float(np.abs(E2 - c0[None, :]).max()) + 1.5      # half-extent + margin
+    def _g2(p):                                            # world ground pt -> centered (x, z)
+        return (float(p[gi]) - c0[0], float(p[gj]) - c0[1])
+    lines = []
+    for tp in tracker.planes:                              # each plane its OWN color, NO labels
+        lines.append((_g2(tp.p0), _g2(tp.p1), tuple(int(c) for c in tp.color), tp.fixed, None))
+    for e in (cvis or []):                                 # in-compete losers: RED dotted, NO labels
+        if e.get("lost"):
+            lines.append((_g2(e["w0"]), _g2(e["w1"]), (0, 0, 255), False, None, True))
+    _selpid = compete_sel.get("pid") if compete_sel is not None else None
+    rays = [(_g2(tp.apex), _g2(tp.p0), _g2(tp.p1), tp.color)
+            for tp in tracker.planes if tp.pid == _selpid]  # rays ONLY for the CIRCLED pair
+    if compete_sel is not None and compete_sel.get("lost") and getattr(tracker, "path", None):
+        _rp0 = tracker.path[-1]                             # circled loser: ray from CURRENT robot pos
+        rays.append(((float(_rp0[0]) - c0[0], float(_rp0[1]) - c0[1]),
+                     _g2(compete_sel["w0"]), _g2(compete_sel["w1"]), (0, 0, 255)))
+    seed_nums = [(float(a) - c0[0], float(b) - c0[1], n)
+                 for (a, b, _z, n) in tracker.world_seed_centroids()]
+    if scene_world is not None and len(scene_world):
+        S = np.asarray(scene_world, np.float64).reshape(-1, 3)
+        scene = np.zeros((len(S), 3), np.float32)
+        scene[:, 0] = S[:, gi] - c0[0]; scene[:, 2] = S[:, gj] - c0[1]
+    else:
+        scene = np.empty((0, 3), np.float32)
+    bm = float(getattr(args, "clench_bin_m", 1.0))          # world pillar grid over the full extent
+    grid = []
+    k0 = int(np.floor((c0[0] - ext) / bm)); k1 = int(np.ceil((c0[0] + ext) / bm))
+    l0 = int(np.floor((c0[1] - ext) / bm)); l1 = int(np.ceil((c0[1] + ext) / bm))
+    for k in range(k0, k1 + 1):
+        grid.append(((k * bm - c0[0], l0 * bm - c0[1]), (k * bm - c0[0], l1 * bm - c0[1])))
+    for l in range(l0, l1 + 1):
+        grid.append(((k0 * bm - c0[0], l * bm - c0[1]), (k1 * bm - c0[0], l * bm - c0[1])))
+    _cw_list = compete_world if isinstance(compete_world, list) else \
+               ([compete_world] if compete_world is not None else [])
+    cc = [(cwx - c0[0], cwy - c0[1], crm) for (cwx, cwy, crm) in _cw_list]
+    return _render_topdown_cam_view(scene, seed_nums, lines, args, "",
+                                    ray_sets=rays, grid_lines_cam=grid,
+                                    compete_circle=cc, max_m_override=ext)
+
+
 def _topdown_panel(left, right, left_title, right_title):
-    """Stack two same-height top-down images side by side with a divider + title bar."""
+    """Stack two same-height top-down images side by side with a divider + title bar.
+    GK_TD_VERTICAL=1: stack VERTICALLY instead -- BEFORE (this frame's solve) on top, a labeled
+    downward arrow between, AFTER (global map updated) below."""
+    if os.environ.get("GK_TD_VERTICAL", ""):
+        w = max(left.shape[1], right.shape[1])
+        def _fitw(im):
+            if im.shape[1] != w:
+                im = cv2.copyMakeBorder(im, 0, 0, 0, w - im.shape[1],
+                                        cv2.BORDER_CONSTANT, value=(22, 22, 22))
+            return im
+        top, bot = _fitw(left), _fitw(right)
+        def _bar(txt):
+            b = np.full((30, w, 3), 12, np.uint8)
+            cv2.putText(b, txt, (14, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.62,
+                        (0, 255, 255), 1, cv2.LINE_AA)
+            return b
+        # arrow band: BEFORE -> (global map update) -> AFTER
+        ab = np.full((46, w, 3), 20, np.uint8)
+        cx = w // 2
+        cv2.arrowedLine(ab, (cx, 6), (cx, 40), (255, 255, 255), 3, cv2.LINE_AA, tipLength=0.45)
+        cv2.putText(ab, "global map update (compete / merge / evict)", (cx + 18, 29),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+        return np.vstack([_bar("BEFORE -- this frame's solved planes"), top,
+                          ab, _bar("AFTER -- global map after update"), bot])
     h = max(left.shape[0], right.shape[0])
     def _fit(im):
         if im.shape[0] != h:
@@ -8143,9 +9015,9 @@ def _topdown_panel(left, right, left_title, right_title):
     left = _fit(left); right = _fit(right)
     div = np.full((h, 4, 3), (90, 90, 90), np.uint8)
     panel = np.hstack([left, div, right])
-    bar = np.full((26, panel.shape[1], 3), 12, np.uint8)          # title strip on top
-    cv2.putText(bar, left_title, (14, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(bar, right_title, (left.shape[1] + 18, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
+    bar = np.full((40, panel.shape[1], 3), 12, np.uint8)          # title strip on top
+    cv2.putText(bar, left_title, (14, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(bar, right_title, (left.shape[1] + 18, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 255, 255), 2, cv2.LINE_AA)
     return np.vstack([bar, panel])
 
 
@@ -8341,6 +9213,16 @@ def _voxel_pillars(seed_pts, bin_m, layer_m, cloud_layers=None, max_range_m=None
     return out
 
 
+def _pillar_cling_box(S, rep, r=0.18):
+    """Tight (lo, hi) bounds of the seeds within r horizontal metres of a pillar rep --
+    the box that CLINGS to the actual rod (same rule as _save_pillar_bboxes_ply)."""
+    S = np.asarray(S, np.float32).reshape(-1, 3)
+    rep = np.asarray(rep, np.float32).reshape(3)
+    d = np.hypot(S[:, 0] - rep[0], S[:, 2] - rep[2]) <= float(r)
+    Q = S[d] if d.any() else rep[None, :]
+    return Q.min(0).astype(np.float32), Q.max(0).astype(np.float32)
+
+
 def _pillar_valid(p: Dict, args) -> bool:
     """SHARED vertical-pillar validity test (solver pre-pass, in-clench fallback, doorway gate):
     >= min_layers occupied slices, > min_pts seed points, and the two COLUMN-NESS gates --
@@ -8467,7 +9349,11 @@ def _horizontal_bars_2d(xyz, uv, args, max_keep=2):
         return out
     out.sort(key=lambda p: p["y"])
     if int(max_keep) >= 2:
-        return [out[0], out[-1]]                             # lowest + highest bar
+        # keep up to max_keep bars spread over the height range (was: lowest+highest ONLY,
+        # which silently discarded a correct MIDDLE bar before the nearly-free angle test
+        # could see it). Downstream evaluates EVERY bar and picks the best-coverage passer.
+        _sel = np.unique(np.round(np.linspace(0, len(out) - 1, int(max_keep))).astype(int))
+        return [out[int(i)] for i in _sel]
     return [max(out, key=lambda p: p["length"])]            # single longest bar
 
 
@@ -8780,74 +9666,88 @@ def _horizontal_bars_pinhole_pca(xyz, args, corner_rays, max_keep=2):
         R = P[sel]
         if len(R) < min_pts:
             continue
-        # 2. top-down PCA + DOMINANT-ACROSS-CLUSTER refit + loose line test.
-        # Two parallel structures at different depths (e.g. inner glass wall at 6.9m + outer
-        # facade at 7.6m) share one height band; a single PCA over the mix comes out DIAGONAL.
-        # So: initial PCA -> across offsets -> keep only the DOMINANT 0.1m across-mode window
-        # (+/- depth_resid) -> refit the direction on that single wall's points.
+        # 2. DENSE-LINE RANSAC (replaces the loose PCA blob test): a bar is a LINE of
+        # returns, so demand it -- tight inlier band, minimum inlier count AND ratio, and a
+        # minimum linear density (points per meter). Sparse scatter that merely trends in a
+        # direction no longer qualifies; the old loose test admitted 5 stray points with a
+        # 1.5:1 extent aspect as a "bar".
         def _pca_dir(Q):
             Xc = Q[:, [0, 2]].astype(np.float64) - Q[:, [0, 2]].mean(0)
             _, _, Vt = np.linalg.svd(Xc, full_matrices=False)
             v = np.array([float(Vt[0][0]), 0.0, float(Vt[0][1])], np.float32)
             return v / (float(np.linalg.norm(v)) + 1e-12)
-        dh = _pca_dir(R)
-        perp = np.array([float(dh[2]), 0.0, -float(dh[0])], np.float32)
-        across = (R - R.mean(0)) @ perp
-        hb = np.round(across / 0.1).astype(np.int64)
-        vals, cts = np.unique(hb, return_counts=True)
-        mode_a = float(vals[int(np.argmax(cts))]) * 0.1
-        R = R[np.abs(across - mode_a) <= depth_resid]
-        if len(R) < min_pts:
-            continue
-        dh = _pca_dir(R)                                   # refit on the single dominant wall
-        perp = np.array([float(dh[2]), 0.0, -float(dh[0])], np.float32)
-        rel = R - R.mean(0)
-        _al = float((rel @ dh).ptp()); _ac = float((rel @ perp).ptp())
-        if _al < 1e-6 or _ac > _al / max(pca_loose, 1.0):   # loose: roughly line-like is enough
-            continue
-        rep = R.mean(0).astype(np.float32)
+        _band_m = float(getattr(args, "clench_h_ransac_band_m", 0.07))
+        _min_inl = max(int(getattr(args, "clench_h_ransac_min_inliers", 8)), min_pts)
+        _min_dens = float(getattr(args, "clench_h_min_pts_per_m", 5.0))
+        _max_lines = int(getattr(args, "clench_h_lines_per_band", 2))
+        _rng = np.random.default_rng(0)
+        _band_n0 = int(len(R))
+        Rband = R
+        for _line_i in range(max(1, _max_lines)):          # SEQUENTIAL multi-line extraction:
+            if len(Rband) < _min_inl:                      # best dense line, remove inliers, repeat --
+                break                                      # two rails in ONE height band both get found
+            XZ = Rband[:, [0, 2]].astype(np.float64)
+            best = None
+            for _ in range(60):
+                i, j = _rng.integers(0, len(XZ), 2)
+                dv = XZ[j] - XZ[i]
+                nn = float(np.hypot(dv[0], dv[1]))
+                if nn < 0.15:
+                    continue
+                dv = dv / nn
+                nrm = np.array([-dv[1], dv[0]])
+                dist = np.abs((XZ - XZ[i]) @ nrm)
+                inl = dist <= _band_m
+                if best is None or inl.sum() > best[0]:
+                    best = (int(inl.sum()), inl.copy())
+            if best is None or best[0] < _min_inl:
+                break
+            Rl = Rband[best[1]]                            # dense-line inliers only
+            dh = _pca_dir(Rl)                              # refit direction on the inliers
+            rel = Rl - Rl.mean(0)
+            _al = float((rel @ dh).ptp())
+            if _al < 0.3 or len(Rl) / max(_al, 1e-6) < _min_dens:
+                break                                      # best remaining line too short/sparse -> stop
+            rep = Rl.mean(0).astype(np.float32)
 
-        # 3. TWO-RAY REGION filter (the par_check_concept picture, top-down): intersect the
-        #    candidate line with the mask's LEFT and RIGHT corner rays in the ground plane.
-        #    Fixing one intersection at range tL on its ray, the other must land on ITS ray
-        #    within the +/-20% range band (clench_side_diff_frac) -- i.e. the line must fall
-        #    inside the pass wedge between the two rays. Pass -> downstream par check skipped.
-        par_pre_ok = False
-        if corner_rays is not None and len(corner_rays) >= 4:
-            def _ray2d(a, b):                              # top-down unit azimuth of a corner-ray pair
-                v = 0.5 * (np.asarray(corner_rays[a], np.float64) + np.asarray(corner_rays[b], np.float64))
-                v2 = np.array([v[0], v[2]])
-                n2 = float(np.linalg.norm(v2))
-                return v2 / n2 if n2 > 1e-9 else None
-            rL2 = _ray2d(0, 3)                             # left  side (TL, BL)
-            rR2 = _ray2d(1, 2)                             # right side (TR, BR)
-            p2 = np.array([float(rep[0]), float(rep[2])])
-            d2 = np.array([float(dh[0]), float(dh[2])])
+            # TWO-RAY REGION filter (top-down): intersect the candidate line with the mask's
+            # LEFT and RIGHT corner rays in the ground plane; the line must land inside the
+            # +/-20% range wedge between the two rays. Pass -> downstream par check skipped.
+            par_pre_ok = False
+            if corner_rays is not None and len(corner_rays) >= 4:
+                def _ray2d(a, b):
+                    v = 0.5 * (np.asarray(corner_rays[a], np.float64) + np.asarray(corner_rays[b], np.float64))
+                    v2 = np.array([v[0], v[2]])
+                    n2 = float(np.linalg.norm(v2))
+                    return v2 / n2 if n2 > 1e-9 else None
+                rL2 = _ray2d(0, 3)
+                rR2 = _ray2d(1, 2)
+                p2 = np.array([float(rep[0]), float(rep[2])])
+                d2 = np.array([float(dh[0]), float(dh[2])])
 
-            def _hit(r2):                                  # range along ray r2 where the LINE crosses it
-                if r2 is None:
-                    return None
-                det = r2[0] * (-d2[1]) - r2[1] * (-d2[0])  # solve s*r2 - t*d2 = p2
-                if abs(det) < 1e-9:
-                    return None                            # line parallel to the ray -> never crosses
-                s = (p2[0] * (-d2[1]) - p2[1] * (-d2[0])) / det
-                return s if s > 0.3 else None
-            tL = _hit(rL2)
-            tR = _hit(rR2)
-            if tL is not None and tR is not None:
-                par_pre_ok = abs(tL - tR) < par_frac * max(tL, tR, norm_floor)
-        proj = np.sort(rel @ dh)
-        out.append({
-            "rep": rep, "dir": dh, "cells": 1 + int(_al),
-            "length": float(proj[-1] - proj[0]),
-            "max_gap": float(np.max(np.diff(proj))) if proj.size >= 2 else 0.0,
-            "y": float(R[:, 1].mean()), "n": int(len(R)),
-            # rescue-strength ratio (mirrors the 360 rect-band record): fraction of this height
-            # band's points on the dominant wall after the across-trim
-            "in_ratio": float(len(R)) / max(1, int(sel.sum())),
-            "members": R.astype(np.float32),
-            "par_pre_ok": bool(par_pre_ok),
-        })
+                def _hit(r2):
+                    if r2 is None:
+                        return None
+                    det = r2[0] * (-d2[1]) - r2[1] * (-d2[0])
+                    if abs(det) < 1e-9:
+                        return None
+                    s = (p2[0] * (-d2[1]) - p2[1] * (-d2[0])) / det
+                    return s if s > 0.3 else None
+                tL = _hit(rL2)
+                tR = _hit(rR2)
+                if tL is not None and tR is not None:
+                    par_pre_ok = abs(tL - tR) < par_frac * max(tL, tR, norm_floor)
+            proj = np.sort(rel @ dh)
+            out.append({
+                "rep": rep, "dir": dh, "cells": 1 + int(_al),
+                "length": float(proj[-1] - proj[0]),
+                "max_gap": float(np.max(np.diff(proj))) if proj.size >= 2 else 0.0,
+                "y": float(Rl[:, 1].mean()), "n": int(len(Rl)),
+                "in_ratio": float(len(Rl)) / max(1, _band_n0),
+                "members": Rl.astype(np.float32),
+                "par_pre_ok": bool(par_pre_ok),
+            })
+            Rband = Rband[~best[1]]                        # strip this line's points, seek the next
     # prefer par-passing candidates, then lowest+highest by height
     out.sort(key=lambda d: (not d["par_pre_ok"], d["y"]))
     return out[:max(1, int(max_keep))]
@@ -8921,7 +9821,9 @@ def _trusted_par_angle_ok(rec, rc, args, tag=""):
         _clamp = ("CLAMP-30(short-pane)" if _raw > 30.0 else
                   ("CLAMP-5(noise-floor)" if _raw < 5.0 else "adaptive"))
     ok = ang <= tol
+    _cnd = (rec or {}).get("dir3_cond")
     _alog(f"ang={ang:.1f}deg tol={tol:.1f}deg [{_clamp}] L={L_vis:.2f}m span={_span:.0f}px "
+          f"cond={'n/a' if _cnd is None else f'{_cnd:.3f}'} [{(rec or {}).get('pin_hside') or '?'}] "
           f"-> {'ACCEPT' if ok else 'REJECT'}")
     return True, ok, ang
 
@@ -10002,10 +10904,13 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
         if (not occ_check_on) and (not bool(getattr(args, "clench_debug_tries", False))):
             return True, None, corners, None
         r = _occ(corners)
+        if not occ_check_on:                              # --no-occ-check: report the score, NEVER reject
+            # (must precede the r-None reject: un-computable occlusion stats -- e.g. a plane
+            # projecting outside the pinhole frame -- otherwise reject under debug-tries even
+            # though the occlusion gate is OFF, making debug logging change behavior)
+            return True, (r[1] if r else None), corners, r
         if r is None:
             return False, None, corners, None
-        if not occ_check_on:                              # --no-occ-check: report the score, never reject
-            return True, r[1], corners, r
         front = float(r[1]["mask_front_frac"]) if r[1] is not None else 0.0
         return ((r[0] <= max_occ) and (front <= max_front)), r[1], corners, r
 
@@ -10033,8 +10938,11 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
         u /= hu; v /= hv
         rel = pts.astype(np.float64) - ctr
         on = np.abs(rel @ n) < seed_tol                       # (a) close to the plane
-        du = np.abs(rel @ u); dv = np.abs(rel @ v)
-        inside = (du <= 0.5 * hu + seed_tol) & (dv <= 0.5 * hv + seed_tol)   # (b) inside the rectangle
+        du = np.abs(rel @ u); dv_s = rel @ v                  # v runs TL->BL: negative = ABOVE the top
+        # (b) inside horizontally + not below the bottom. NO top bound: a plane too short to
+        # reach a seed still claims it when the seed sits perpendicularly ABOVE the pane
+        # (short-top planes must not lose coverage credit for glass straight above them).
+        inside = (du <= 0.5 * hu + seed_tol) & (dv_s <= 0.5 * hv + seed_tol)
         captured = on & inside
         if seed_w is None:                                    # uniform: fraction of seeds captured
             return float(np.mean(captured))
@@ -10064,7 +10972,8 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
         rel = pts.astype(np.float64) - ctr
         on = np.abs(rel @ n) < seed_tol
         duu = rel @ u; dvv = rel @ v
-        captured = on & (np.abs(duu) <= 0.5 * hu + seed_tol) & (np.abs(dvv) <= 0.5 * hv + seed_tol)
+        # same one-sided vertical rule as _seed_cov: seeds ABOVE the top edge still count
+        captured = on & (np.abs(duu) <= 0.5 * hu + seed_tol) & (dvv <= 0.5 * hv + seed_tol)
         if not captured.any():
             return 0.0, 0.0
         if seed_w is None:
@@ -10602,7 +11511,9 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
             # rescue both used to bypass par entirely -> wrong-direction bars placed as SLANTED planes).
             # Angle-check the final quad's facing vs the trusted silhouette direction d3 (360 great
             # circle / pinhole VP). No-op when d3 is absent/ill-conditioned (untrusted or short edge).
-            if par:
+            # --no-par-check bypasses this WHOLE block (incl. the disarmed dv/dh fallback): the
+            # no-verification ablation must place bars with NO direction test of any kind.
+            if par and par_check_on:
                 _hh, _okk, _angg = _trusted_par_angle_ok(rec, rc_save_h, args, tag=f"h{hi:02d}-facing")
                 if _hh and not _okk:
                     par = False
@@ -10612,15 +11523,29 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
                     par = False        # rescue is conditional on an ARMED facing gate
                     _hnote(f"    horiz h{hi:02d} (LONG {_blen:.2f}m): DROP -- trusted-rail rescue "
                            f"needs an armed facing gate (d3 absent/short-edge) and it fell back")
-                elif not _hh and _blen > bar_span_len_m:
-                    # LONG-bar coverage path with a DISARMED facing gate: coverage alone must not
-                    # vouch for direction (a 46deg diagonal bar through two parallel facades read
-                    # covL=82% and placed) -> run the classic dv/dh par on the synthetic pair.
+                elif not _hh:
+                    # DISARMED facing gate: NOTHING may vouch for direction by itself -- not
+                    # long-bar coverage (46deg diagonal bar read covL=82% and placed) and not
+                    # par_pre_ok either (a 2D ray-crossing band test, orientation-blind: 30deg+
+                    # misoriented SHORT bars placed as "ss" with dv/dh never computed) -> EVERY
+                    # bar falls back to the classic dv/dh par on the synthetic pair, AND with a
+                    # STRICTER side-difference tolerance than vouched planes get: dv/dh alone is
+                    # a weak slant detector, so unvouched bars must be clearly parallelogram-like
+                    # (clench_fallback_side_frac, default 0.10 vs the normal 0.20).
                     _pcl, _ = _par_check(rect_rays(0, 1, R2), 0, 1, R2, tag=f"h{hi:02d}-fallback")
-                    if not _pcl:
+                    _ffrac = float(getattr(args, "clench_fallback_side_frac", 0.10))
+                    _strict = False
+                    _rcf = rect_rays_touch(0, 1, R2, rays)
+                    if _rcf is not None:
+                        _vL, _vR, _hT, _hB = _sides(_rcf)
+                        _strict = (abs(_vL - _vR) < _ffrac * max(_vL, _vR, _par_norm_floor)
+                                   and abs(_hT - _hB) < _ffrac * max(_hT, _hB, _par_norm_floor))
+                    if not (_pcl and _strict):
                         par = False
-                        _hnote(f"    horiz h{hi:02d} (LONG {_blen:.2f}m): DROP -- facing gate "
-                               f"disarmed and classic dv/dh par FAILED (direction unvouched)")
+                        _hnote(f"    horiz h{hi:02d} ({_blen:.2f}m): DROP -- facing gate "
+                               f"disarmed; dv/dh fallback {'FAILED' if not _pcl else ''}"
+                               f"{'' if not _pcl else f'passed loose but FAILED strict ({_ffrac:.2f})'}"
+                               f" (direction unvouched)")
             floor_ok_h, floor_frac_h = _floor_gate(corners_h)   # active shape gate (see the 2-pillar path)
             if par and floor_ok_h:
                 ok_h, st_h, used_h, ro = _occ_gate(corners_h)
@@ -10629,7 +11554,17 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
                 ro = _occ(corners_h) if dbg else None
             if dbg:                                       # record EVERY horizontal-bar try in the log (j=-3)
                 std = ro[1] if (ro and ro[1] is not None) else None
+                _hbx = []
+                _M = np.asarray(hp.get("members", np.empty((0, 3))), np.float32).reshape(-1, 3)
+                if len(_M):                               # the bar's one 0.1m height slab, tight bounds
+                    _yc = float(np.median(_M[:, 1]))
+                    _Ms = _M[np.abs(_M[:, 1] - _yc) <= 0.1]
+                    if len(_Ms):
+                        _blo, _bhi = _Ms.min(0).astype(np.float32), _Ms.max(0).astype(np.float32)
+                        _blo[1], _bhi[1] = _yc - 0.05, _yc + 0.05
+                        _hbx = [(_blo, _bhi)]
                 debug_tries.append({"i": int(hi), "j": -3, "borrow_mask": -1, "borrow_color": "horizontal",
+                                    "pillar_boxes": _hbx,
                                     "corners": np.asarray(corners_h, np.float32),
                                     "used": np.asarray(used_h, np.float32),
                                     "par_sides": _sides(rc_bh) if rc_bh is not None else None,
@@ -10642,6 +11577,7 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
                                     "grn_vs": std["grn_vs"] if std is not None else np.empty((0,), np.int64),
                                     "grn_us": std["grn_us"] if std is not None else np.empty((0,), np.int64),
                                     "par_ok": bool(par), "passed": bool(ok_h),
+                                    "why": f"par={par} floor_ok={floor_ok_h} occ_ok={ok_h}",
                                     "floor_frac": float(floor_frac_h),
                                     "floor_rejected": bool(par and not floor_ok_h),
                                     "ray_corners": np.asarray(rc_save_h, np.float32),
@@ -10841,6 +11777,10 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
             n_span_fail += 1                               # quad formation failed (rays ~parallel to the
             _hnote(f"    pair({i},{j}): DROP -- rect_span could not form a quad "
                    f"(pillar ground-line ~parallel/degenerate vs the mask corner rays)")
+            if dbg:                                        # record the SPAN-FAILED pair too (no quad ->
+                debug_tries.append({"i": int(i), "j": int(j), "span_fail": True,   # boxes-only try ply)
+                                    "pillar_boxes": [_pillar_cling_box(seed_arr, reps[int(i)]),
+                                                     _pillar_cling_box(seed_arr, reps[int(j)])]})
             continue
         rc = rect_rays(i, j, reps)                         # ray-bounded shape -> parallelogram test
         _tp = time.perf_counter()
@@ -10882,6 +11822,8 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
                                 "floor_frac": float(floor_frac),
                                 "floor_rejected": bool(par_ok and not floor_ok),
                                 "ray_corners": np.asarray(rc_save, np.float32),
+                                "pillar_boxes": [_pillar_cling_box(seed_arr, reps[int(i)]),
+                                                 _pillar_cling_box(seed_arr, reps[int(j)])],
                                 "cov": float(_seed_cov(used if ok else corners))})
         if not par_ok:
             n_par_fail += 1
@@ -10947,7 +11889,7 @@ def _clench_plane_corners(rec, seed_pts, args, info=None,
 
 def _compute_all_clench(big_idx, mask_ray_records, seed_records, args,
                         big_masks_full=None, scene_depth=None, W=None, H=None, pc_xyz=None,
-                        floor_xyz=None, floor_mask=None):
+                        floor_xyz=None, floor_mask=None, small_ray_records=None):
     """Run the clench plane fit ONCE per big mask (the algorithm), so the save/render
     functions can reuse the result instead of recomputing it. When big_masks_full +
     scene_depth (+W,H) are given, each plane is validated by the in-mask / no-occlusion
@@ -10961,6 +11903,7 @@ def _compute_all_clench(big_idx, mask_ray_records, seed_records, args,
     seeds_by_mask: Dict[int, List[np.ndarray]] = {}
     uv_by_mask: Dict[int, List] = {}                        # parallel image (u,v) per seed, for 2D bars
     weights_by_mask: Dict[int, List[float]] = {}           # parallel accumulated-seed-count weight per seed
+    small_by_mask: Dict[int, List[int]] = {}               # parallel originating SMALL-mask id per seed
     _po = float(getattr(args, "pano_pixel_offset", 1.0))
     _t_group = time.perf_counter()
     for rec in seed_records:
@@ -10978,6 +11921,7 @@ def _compute_all_clench(big_idx, mask_ray_records, seed_records, args,
             seeds_by_mask.setdefault(int(o), []).append(pt)
             uv_by_mask.setdefault(int(o), []).append(uv)
             weights_by_mask.setdefault(int(o), []).append(aw)
+            small_by_mask.setdefault(int(o), []).append(int(rec.get("mask_idx", -1)))
     _seed_group_time = time.perf_counter() - _t_group
 
     _bin_m = float(getattr(args, "clench_bin_m", 1.0))
@@ -11019,24 +11963,76 @@ def _compute_all_clench(big_idx, mask_ray_records, seed_records, args,
     _t_horiz = time.perf_counter()
     horiz_by_mask: Dict[int, List[Dict]] = {}
     for bi in [int(x) for x in big_idx]:
-        recs = list(zip(seeds_by_mask.get(bi, []), uv_by_mask.get(bi, [])))
-        recs = [(p, q) for (p, q) in recs if q is not None]   # need a 2D coord for the image lines
+        _sm_all = small_by_mask.get(bi, [])
+        if len(_sm_all) != len(seeds_by_mask.get(bi, [])):
+            _sm_all = [-1] * len(seeds_by_mask.get(bi, []))
+        recs = list(zip(seeds_by_mask.get(bi, []), uv_by_mask.get(bi, []), _sm_all))
+        recs = [(p, q, s) for (p, q, s) in recs if q is not None]  # need a 2D coord for the image lines
         if not recs:
             horiz_by_mask[bi] = []
             continue
-        xyz_bi = np.stack([p for p, _ in recs], axis=0)
-        uv_bi = np.stack([q for _, q in recs], axis=0)
+        xyz_bi = np.stack([p for p, _, _ in recs], axis=0)
+        uv_bi = np.stack([q for _, q, _ in recs], axis=0)
         # RECT-BAND method: fit an axis-aligned rectangle to the seeds, read a wide TOP and BOTTOM 2D band,
         # then filter depth-JUMP points + keep the connected run -> a sill and/or transom horizontal bar.
         _mask_bi = (big_masks_full or {}).get(bi)
         _rays_bi = (mask_ray_records.get(bi) or {}).get("rays")
         if _PINHOLE is not None:
-            # PINHOLE: dedicated height-banded top-down PCA path with early ray-contact par check
-            # (loose linearity; downstream par check skipped for par_pre_ok bars). 360 path untouched.
-            horiz_by_mask[bi] = _horizontal_bars_pinhole_pca(xyz_bi, args, _rays_bi, max_keep=_h_max)
+            # PINHOLE: dedicated height-banded top-down dense-line path with early ray-contact
+            # par check (downstream par check skipped for par_pre_ok bars). 360 path untouched.
+            _bars = _horizontal_bars_pinhole_pca(xyz_bi, args, _rays_bi, max_keep=_h_max)
+            if int(_h_max) > 2:
+                # rect-band is STRUCTURALLY 2 bars (top+bottom edges) -> a mid-height rail never
+                # becomes a candidate. With a raised cap, ALSO run the image-line RANSAC extractor
+                # and merge novel bars; the (cheap) angle test + coverage comparison judge them all.
+                for _nb in _horizontal_bars_2d(xyz_bi, uv_bi, args, max_keep=_h_max):
+                    _dupe = False
+                    for _ob in _bars:
+                        _dr = float(np.linalg.norm(np.asarray(_nb["rep"]) - np.asarray(_ob["rep"])))
+                        _dd = abs(float(np.dot(np.asarray(_nb.get("dir", _nb.get("d")), np.float64),
+                                               np.asarray(_ob.get("dir", _ob.get("d")), np.float64))))
+                        if _dr < 0.5 and _dd > 0.966:
+                            _dupe = True
+                            break
+                    if not _dupe:
+                        _bars.append(_nb)
         else:
-            horiz_by_mask[bi] = _horizontal_bars_rect_band(xyz_bi, uv_bi, W, H, args, max_keep=_h_max,
-                                                           mask=_mask_bi, corner_rays=_rays_bi)
+            _bars = _horizontal_bars_rect_band(xyz_bi, uv_bi, W, H, args, max_keep=_h_max,
+                                               mask=_mask_bi, corner_rays=_rays_bi)
+        # PER-SMALL-MASK bars: the pooled extraction can miss a clean rail when a big mask's
+        # mixed seed pool (several panes at different depths/heights) drowns it. Re-run the
+        # extractor on each owned small mask's OWN seed subset and append novel bars (dedup by
+        # rep proximity + direction). Same gates downstream; only candidate generation widens.
+        _uniq = {}
+        for _k, (_p, _q, _sid) in enumerate(recs):
+            if _sid >= 0:
+                _uniq.setdefault(_sid, []).append(_k)
+        if True:
+            for _sid, _ks in _uniq.items():
+                if len(_ks) < int(getattr(args, "clench_h_min_pts", 5)) or len(_ks) == len(recs):
+                    continue
+                _sx = xyz_bi[_ks]
+                # the SMALL's OWN quad rays (computed in process_frame) beat the big mask's --
+                # an over-merged big's degenerate quad must not veto a clean per-pane rail
+                _srec = (small_ray_records or {}).get(int(_sid))
+                _rays_s = (_srec or {}).get("rays") or _rays_bi
+                if _PINHOLE is not None:
+                    _sb = _horizontal_bars_pinhole_pca(_sx, args, _rays_s, max_keep=1)
+                else:
+                    _sb = _horizontal_bars_rect_band(_sx, uv_bi[_ks], W, H, args, max_keep=1,
+                                                     mask=_mask_bi, corner_rays=_rays_s)
+                for _nb in _sb:
+                    _dup = False
+                    for _ob in _bars:
+                        _dr = float(np.linalg.norm(np.asarray(_nb["rep"]) - np.asarray(_ob["rep"])))
+                        _dd = abs(float(np.dot(np.asarray(_nb.get("dir", _nb.get("d")), np.float64),
+                                               np.asarray(_ob.get("dir", _ob.get("d")), np.float64))))
+                        if _dr < 0.5 and _dd > 0.966:      # same bar (within 0.5m, <15deg)
+                            _dup = True
+                            break
+                    if not _dup:
+                        _bars.append(_nb)
+        horiz_by_mask[bi] = _bars
     horiz_pillar_time = time.perf_counter() - _t_horiz
 
     # For each ONE-pillar mask, BORROW adjacent neighbour pillars: any valid pillar of ANOTHER
@@ -11296,7 +12292,12 @@ def _finalize_clench(res, info, seed_pts, layer_m, args, rays=None):
                     pu = float((Sd @ (u / nu)).ptp())
                     if pu > 1e-6:
                         max_w = min(max_w, (1.0 + over_w) * pu)
-                if nv > 1e-9:
+                # HEIGHT source for horizontal bars: a bar's seeds are a THIN horizontal line
+                # (pv ~ 0 by construction), so clamping height to the seed vertical spread crushes
+                # tall panes to slivers. When --clench-h-height-from-mask, let the image ray box
+                # (box[1], the mask's full top-to-bottom extent) carry the height instead; the
+                # bracketed-seed cap above still applies when seeds actually delimit both edges.
+                if nv > 1e-9 and not bool(getattr(args, "clench_h_height_from_mask", False)):
                     pv = float((Sd @ (v / nv)).ptp())
                     if pv > 1e-6:
                         max_h = min(max_h, (1.0 + over_w) * pv)
@@ -11382,17 +12383,40 @@ def _save_clench_rays_and_planes(frame_dir, frame_id, big_idx, mask_ray_records,
         if rec is None:
             continue
         crgb = np.asarray(rec["color_rgb"], np.uint8).reshape(3)
-        # ALWAYS draw the big mask's own 4 corner rays (full length), no matter the outcome/group.
-        for ray in rec.get("rays", []):
-            rp = _make_ray_points(np.asarray(ray, np.float32),
-                                  ray_length=float(args.ray_length), ray_samples=int(args.ray_samples))
-            ray_xyz.append(rp); ray_rgb.append(np.repeat(crgb[None, :], len(rp), axis=0))
+        # GK_EMPH_RGB="r,g,b": render THAT mask's rays MUCH thicker (offset bundle) than the others'.
+        _ee = os.environ.get("GK_EMPH_RGB", "")
+        _emph = bool(_ee) and tuple(int(x) for x in _ee.split(",")) == tuple(int(x) for x in crgb)
         res, info = clench_by_mask.get(bi, (None, {}))    # per-mask decision is logged by _save_clench_debug_tries
+        # FOCUS-ONLY rays: when an emphasis color is configured (GK_EMPH_RGB, even if gated off
+        # for this frame via GK_EMPH_FRAME), ONLY the focus mask's rays are saved -- every other
+        # mask (and every other frame) saves none. Without a focus configured, fall back to
+        # GK_RAYS_SOLVED_ONLY=1 (rays only for masks whose plane SOLVED).
+        _ee_any = os.environ.get("GK_EMPH_RGB", "") or os.environ.get("_GK_EMPH_RGB_SAVED", "")
+        if _ee_any:
+            _rays_ok = _emph
+        else:
+            _rays_ok = not (os.environ.get("GK_RAYS_SOLVED_ONLY", "") and res is None)
+        if _rays_ok:
+            for ray in rec.get("rays", []):
+                rp = _make_ray_points(np.asarray(ray, np.float32),
+                                      ray_length=float(args.ray_length), ray_samples=int(args.ray_samples))
+                if _emph:                                 # thicken: dense parallel offset bundle
+                    rd = np.asarray(ray, np.float64); rd /= max(1e-9, np.linalg.norm(rd))
+                    a = np.cross(rd, [0.0, 1.0, 0.0]); a /= max(1e-9, np.linalg.norm(a))
+                    b = np.cross(rd, a)
+                    rp = np.concatenate([rp] + [rp + (rr * (np.cos(t) * a + np.sin(t) * b)).astype(np.float32)
+                                                for rr in (0.025, 0.05)
+                                                for t in np.linspace(0, 2 * np.pi, 12, endpoint=False)], 0)
+                ray_xyz.append(rp); ray_rgb.append(np.repeat(crgb[None, :], len(rp), axis=0))
         if res is None:
             ce = info.get("corners_extreme")             # failed mask: target box -> planes_FAILED (debug)
             if ce is not None:
-                patch = _patch(np.asarray(ce, np.float32))
-                f_plane_xyz.append(patch); f_plane_rgb.append(np.repeat(crgb[None, :], len(patch), axis=0))
+                if os.environ.get("GK_PLANE_PRETTY", ""):
+                    _fp, _fc = _pretty_plane_pts(ce, su, sv, crgb)
+                    f_plane_xyz.append(_fp); f_plane_rgb.append(_fc)
+                else:
+                    patch = _patch(np.asarray(ce, np.float32))
+                    f_plane_xyz.append(patch); f_plane_rgb.append(np.repeat(crgb[None, :], len(patch), axis=0))
             continue
         # planes ply saves the RAY-CORNER shape (ray_corners): each corner sits ON its mask corner
         # ray, so the two vertical sides keep their TRUE (possibly unequal) lengths -- this is what
@@ -11400,8 +12424,19 @@ def _save_clench_rays_and_planes(frame_dir, frame_id, big_idx, mask_ray_records,
         plane_corners = (info or {}).get("ray_corners")
         if plane_corners is None:
             plane_corners = res[0]
-        patch = _patch(np.asarray(plane_corners, np.float32), rec.get("mask"))
-        plane_xyz.append(patch); plane_rgb.append(np.repeat(crgb[None, :], len(patch), axis=0))
+        if os.environ.get("GK_PLANE_PRETTY", ""):
+            _pp, _pc = _pretty_plane_pts(plane_corners, su, sv, crgb)
+            plane_xyz.append(_pp); plane_rgb.append(_pc)
+        else:
+            patch = _patch(np.asarray(plane_corners, np.float32), rec.get("mask"))
+            plane_xyz.append(patch); plane_rgb.append(np.repeat(crgb[None, :], len(patch), axis=0))
+        if _emph:                # the 4 RAY POINTS (plane corners ON the rays) as fat sphere blobs
+            _rng = np.random.RandomState(0)
+            for _cpt in np.asarray(plane_corners, np.float32).reshape(-1, 3):
+                sph = _rng.normal(size=(120, 3)).astype(np.float32)
+                sph /= np.linalg.norm(sph, axis=1, keepdims=True) / 0.05
+                ray_xyz.append(_cpt[None, :] + sph)
+                ray_rgb.append(np.repeat(crgb[None, :], 120, axis=0))
 
     def _cat(parts, dt):
         return np.concatenate(parts, axis=0).astype(dt) if parts else np.empty((0, 3), dtype=dt)
@@ -11817,6 +12852,120 @@ def _save_mask_raypoint_overlay(path, bgr, big_idx, mask_ray_records, W, H):
     cv2.imwrite(path, vis)
 
 
+def _save_silhouette_templates(out_dir, frame_id, bgr, big_idx, mask_ray_records, args, W, H):
+    """PAPER-FIGURE templates (GK_SILH_TPL_DIR): FULL 360 pano per IRREGULAR big mask (one whose
+    curve-repair algorithm flagged a broken silhouette: fixed-top / fixed-bot / nofix-both) with
+    (1) a faint equirect BEND-TEMPLATE grid in the background (4-wall room: straight vertical 3D
+    lines + horizontal 3D lines that bend as great-circle arcs), (2) the translucent mask, and
+    (3) the four silhouette edges -- horizontal ones as TRUE 360 curves, support edge THICK."""
+    import os as _os
+    _os.makedirs(out_dir, exist_ok=True)
+    po = float(getattr(args, "pano_pixel_offset", 1.0))
+
+    def _proj(P):                                       # cam 3D pts -> pano (u,v)
+        x, y, z = P[:, 0], P[:, 1], P[:, 2]
+        hori = np.hypot(x, z)
+        u = W / (2*np.pi) * np.arctan2(x, z) + W/2.0 + po
+        v = W / (2*np.pi) * np.arctan2(y, hori + 1e-9) + H/2.0 + po
+        return u, v
+
+    def _bend_grid():                                   # faint 4-wall equirect bend template
+        g = bgr.copy()
+        d = 4.0
+        walls = [(np.array([0,0,1.]), np.array([1,0,0.])),   # front: normal z, along x
+                 (np.array([0,0,-1.]), np.array([1,0,0.])),
+                 (np.array([1,0,0.]), np.array([0,0,1.])),
+                 (np.array([-1,0,0.]), np.array([0,0,1.]))]
+        for n, a in walls:
+            base = n * d
+            for h in np.arange(-1.2, 2.21, 0.55):       # horizontal 3D lines -> ARCS (yellow)
+                t = np.linspace(-d, d, 400)
+                P = base[None,:] + a[None,:]*t[:,None]; P = P.astype(np.float64); P[:,1] = -h
+                u, v = _proj(P)
+                ok = (v>=0)&(v<H)
+                poly = np.stack([u[ok], v[ok]], 1)
+                for seg in np.split(np.arange(ok.sum()), np.where(np.abs(np.diff(u[ok]))>W*0.5)[0]+1):
+                    if len(seg) > 1:
+                        cv2.polylines(g, [np.round(poly[seg]).astype(np.int32)], False,
+                                      (60, 220, 255), 2, cv2.LINE_AA)
+            for t0 in np.arange(-d, d+0.01, 0.8):       # vertical 3D lines -> STRAIGHT (orange)
+                hh = np.linspace(-2.4, 1.4, 60)
+                P = base[None,:] + a[None,:]*t0; P = np.repeat(P, len(hh), 0).astype(np.float64)
+                P[:,1] = -hh
+                u, v = _proj(P)
+                ok = (v>=0)&(v<H)
+                if ok.sum() > 1:
+                    poly = np.stack([u[ok], v[ok]], 1)
+                    cv2.polylines(g, [np.round(poly).astype(np.int32)], False,
+                                  (0, 140, 255), 2, cv2.LINE_AA)
+        return cv2.addWeighted(g, 0.65, bgr, 0.35, 0)   # visible grid over the pano
+
+    def _curve_pts(n, u0, u1):
+        us = np.arange(int(u0), int(u1) + 1, 2, dtype=np.float64)
+        ny = float(n[1])
+        if abs(ny) < 1e-8 or us.size < 2:
+            return None
+        th = (us - W / 2.0 - po) * (2.0 * np.pi / W)
+        ph = np.arctan(-(float(n[0]) * np.sin(th) + float(n[2]) * np.cos(th)) / ny)
+        vs = H / 2.0 + po + ph * W / (2.0 * np.pi)
+        ok = np.isfinite(vs) & (vs >= 0) & (vs < H)
+        return us[ok], vs[ok]
+
+    base_grid = None
+    for bi in [int(x) for x in (big_idx or [])]:
+        rec = (mask_ray_records or {}).get(int(bi))
+        if rec is None or rec.get("mask") is None:
+            continue
+        cr = rec.get("curve_repair") or {}
+        status = str(cr.get("status", "off"))
+        mk = np.asarray(rec["mask"], bool)
+        C = np.asarray(rec.get("corners_uv", []), np.float64).reshape(-1, 2)
+        if not mk.any() or C.shape[0] != 4:
+            continue
+        if int(mk.sum()) < int(os.environ.get("GK_SILH_MIN_AREA", "0")):
+            continue                                     # BIG masks only (env px threshold)
+        _ys0, _xs0 = np.where(mk)
+        _ext = float(mk.sum()) / max(1.0, float((_ys0.max()-_ys0.min()+1) * (_xs0.max()-_xs0.min()+1)))
+        if _ext > float(os.environ.get("GK_SILH_MAX_EXTENT", "1.0")):
+            continue                                     # IRREGULAR only: mask fills its bbox POORLY
+                                                         # (high occlusion residual = low extent)
+        if base_grid is None:
+            base_grid = _bend_grid()                     # build once per frame
+        crgb = np.asarray(rec["color_rgb"], np.uint8).reshape(3)
+        cb = (int(crgb[2]), int(crgb[1]), int(crgb[0]))
+        anchor = "bot" if status == "fixed-top" else ("top" if status == "fixed-bot" else
+                 ("top" if float(cr.get("top") or 0.0) >= float(cr.get("bot") or 0.0) else "bot"))
+        vis = base_grid.copy()
+        vis[mk] = (vis[mk].astype(np.float32) * 0.55
+                   + np.array(cb, np.float32) * 0.45).clip(0, 255).astype(np.uint8)
+        ys, xs = np.where(mk)
+        u0, u1 = max(0, int(xs.min()) - 40), min(W - 1, int(xs.max()) + 40)
+        r = [np.asarray(_pano_pixel_to_unit_ray_cam(float(u), float(v), W, H, pixel_offset=po),
+                        np.float64) for (u, v) in C]
+        for (a, b, lbl) in ((0, 1, "top"), (3, 2, "bot")):
+            n = np.cross(r[a], r[b]); nn = float(np.linalg.norm(n))
+            if nn < 1e-9:
+                continue
+            pts = _curve_pts(n / nn, u0, u1)
+            if pts is None:
+                continue
+            us, vs = pts
+            poly = np.stack([us, vs], 1)
+            for seg in np.split(np.arange(len(us)), np.where(np.diff(us) > 4)[0] + 1):
+                if len(seg) > 1:
+                    cv2.polylines(vis, [np.round(poly[seg]).astype(np.int32)], False,
+                                  (0, 220, 255) if lbl == anchor else (255, 255, 255),
+                                  9 if lbl == anchor else 2, cv2.LINE_AA)
+        for a_, b_ in ((0, 3), (1, 2)):
+            cv2.line(vis, (int(round(C[a_][0])), int(round(C[a_][1]))),
+                     (int(round(C[b_][0])), int(round(C[b_][1]))), (255, 255, 255), 2, cv2.LINE_AA)
+        for q in C:                                       # the 4 QUAD RAY POINTS (no text)
+            pq = (int(round(q[0])), int(round(q[1])))
+            cv2.circle(vis, pq, 9, cb, -1, cv2.LINE_AA)
+            cv2.circle(vis, pq, 9, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.imwrite(_os.path.join(out_dir, f"f{frame_id:06d}_m{int(bi):02d}.png"), vis)
+
+
 def _save_curve_repair_overlay(path, bgr, big_idx, mask_ray_records, args, W, H):
     """360 CURVE-REPAIR audit (ported from the ROS node). Per big mask: contour + the top/bottom
     through-corner great circles (through the FINAL corners) + BEFORE-repair corners (gray + pull
@@ -11824,8 +12973,7 @@ def _save_curve_repair_overlay(path, bgr, big_idx, mask_ray_records, args, W, H)
     GREEN = that horizontal edge was solved/repaired, RED = nofix-both. Shows the whole
     RANSAC-good-line -> fit -> repair -> push-to-extreme decision per frame."""
     po = float(getattr(args, "pano_pixel_offset", 1.0))
-    vis = (bgr.astype(np.float32) * 0.6).astype(np.uint8) if (bgr.shape[1], bgr.shape[0]) == (W, H) \
-        else (cv2.resize(bgr, (W, H)).astype(np.float32) * 0.6).astype(np.uint8)
+    vis = bgr.copy() if (bgr.shape[1], bgr.shape[0]) == (W, H) else cv2.resize(bgr, (W, H))
 
     def _curve(vis_, n, u0, u1, col, thick):
         us = np.arange(int(u0), int(u1) + 1, 2, dtype=np.float64)
@@ -11853,23 +13001,43 @@ def _save_curve_repair_overlay(path, bgr, big_idx, mask_ray_records, args, W, H)
         C = np.asarray(rec.get("corners_uv", []), np.float64).reshape(-1, 2)
         cont, _ = cv2.findContours(np.asarray(mk, np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         cb = tuple(int(x) for x in np.asarray(rec["color_rgb"])[::-1])
-        cv2.drawContours(vis, cont, -1, cb, 1)
+        _ee = os.environ.get("GK_EMPH_RGB", "")
+        _emph_m = bool(_ee) and tuple(int(x) for x in _ee.split(",")) == \
+            tuple(int(x) for x in np.asarray(rec["color_rgb"]).reshape(3))
+        if _emph_m:                       # MAJOR SEGMENT highlight: semi-transparent fill + bold outline
+            mf = np.asarray(mk, bool)
+            vis[mf] = (vis[mf].astype(np.float32) * 0.55
+                       + np.array(cb, np.float32) * 0.45).clip(0, 255).astype(np.uint8)
+        cv2.drawContours(vis, cont, -1, cb, 4 if _emph_m else 1)
         if C.shape[0] != 4:
             continue
         ys, xs = np.where(np.asarray(mk, bool))
         u0, u1 = max(0, int(xs.min()) - 40), min(W - 1, int(xs.max()) + 40)
         r = [np.asarray(_pano_pixel_to_unit_ray_cam(float(u), float(v), W, H, pixel_offset=po), np.float64)
              for (u, v) in C]
+        # which horizontal edge is the RANSAC-SUPPORTED anchor? (EVERY mask, every frame)
+        if status == "fixed-top":
+            _anchor = "bot"               # top was repaired -> bottom is the trusted support line
+        elif status == "fixed-bot":
+            _anchor = "top"
+        else:                             # clean/other: the better-followed edge is the support
+            _anchor = "top" if float(cr.get("top") or 0.0) >= float(cr.get("bot") or 0.0) else "bot"
         for (a, b, base_col, lbl) in ((0, 1, (0, 255, 255), "top"), (3, 2, (255, 0, 255), "bot")):
             n = np.cross(r[a], r[b]); nn = float(np.linalg.norm(n))
             if nn < 1e-9:
                 continue
-            col, thick = base_col, 1
+            col = base_col
             if status == f"fixed-{lbl}":
-                col, thick = (80, 255, 80), 2
+                col = (80, 255, 80)
             elif status == "nofix-both":
-                col, thick = (0, 0, 255), 2
+                col = (0, 0, 255)
+            # ONE thick RANSAC support line per mask; the other edge is just the FITTED curve
+            thick = (10 if _emph_m else 6) if lbl == _anchor else 2
             _curve(vis, n / nn, u0, u1, col, thick)
+        if _emph_m:                       # close the SUPPORT QUAD: thin vertical sides (undistorted)
+            for a_, b_ in ((0, 3), (1, 2)):
+                cv2.line(vis, (int(round(C[a_][0])), int(round(C[a_][1]))),
+                         (int(round(C[b_][0])), int(round(C[b_][1]))), cb, 2, cv2.LINE_AA)
         Cp = rec.get("corners_uv_pre")
         if Cp is not None:
             Cp = np.asarray(Cp, np.float64).reshape(-1, 2)
@@ -11883,19 +13051,22 @@ def _save_curve_repair_overlay(path, bgr, big_idx, mask_ray_records, args, W, H)
             p = (int(round(C[k][0])), int(round(C[k][1])))
             cv2.circle(vis, p, 4, (255, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(vis, p, 4, (0, 0, 0), 1, cv2.LINE_AA)
-        _f = lambda x: "n/a" if x is None else f"{x*100:.0f}%"
-        txt = f"b{int(bi)} {status} t={_f(cr.get('top'))} b={_f(cr.get('bot'))}"
-        if cr.get("expanded_px"):
-            txt += f" exp={cr.get('expanded_px', 0):.0f}px"
-        if status.startswith("fixed"):
-            txt += f" moved={cr.get('moved_px', 0):.0f}px"
-        cv2.putText(vis, txt, (int(xs.mean()), int(ys.mean())), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(vis, txt, (int(xs.mean()), int(ys.mean())), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45, (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(vis, "curve repair: yellow/magenta=clean  GREEN=repaired line  RED=nofix-both  "
-                "gray=pre-repair corner  o=final", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                (0, 255, 255), 1, cv2.LINE_AA)
+        # (per-mask verdict text removed -- curves only, full-brightness image)
+        # GK_EMPH_RGB: for THAT mask, highlight its 4 ray points and draw 4 lines from a robot
+        # source point (below the pane) converging to them -- the ray-cast schematic in-image.
+        _ee = os.environ.get("GK_EMPH_RGB", "")
+        if _ee and tuple(int(x) for x in _ee.split(",")) == \
+                tuple(int(x) for x in np.asarray(rec["color_rgb"]).reshape(3)):
+            src = (int(round(float(np.mean([c[0] for c in C])))), H - 14)
+            for k in range(4):
+                p = (int(round(C[k][0])), int(round(C[k][1])))
+                cv2.line(vis, src, p, (255, 255, 255), 2, cv2.LINE_AA)
+            for k in range(4):
+                p = (int(round(C[k][0])), int(round(C[k][1])))
+                cv2.circle(vis, p, 8, cb, -1, cv2.LINE_AA)
+                cv2.circle(vis, p, 8, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.circle(vis, src, 9, (230, 90, 0), -1, cv2.LINE_AA)
+            cv2.circle(vis, src, 9, (255, 255, 255), 2, cv2.LINE_AA)
     cv2.imwrite(path, vis)
 
 
@@ -11973,6 +13144,20 @@ def _save_hori_parallelogram_debug(path, bgr, big_idx, clench_by_mask, mask_ray_
     cv2.imwrite(path, vis)
 
 
+def _pretty_plane_pts(corners, su, sv, crgb):
+    """GK_PLANE_PRETTY styling for ANY plane-patch ply: SOLID dense fill (4x sampling, no
+    stripes), pastel body (semi-transparent look), BLACK contour along the 4 edges."""
+    cc = np.asarray(corners, np.float32).reshape(4, 3)
+    patch = _make_plane_patch_from_quad_corners(cc, su * 4, sv * 4).astype(np.float32)
+    body = np.array([70, 160, 255], np.uint8)     # ALL planes ONE color: AZURE (mask color unused)
+    rgb = np.repeat(body[None, :], len(patch), axis=0)
+    t = np.linspace(0.0, 1.0, 500, dtype=np.float32)[:, None]
+    edge = np.concatenate([cc[a][None, :] * (1 - t) + cc[b][None, :] * t
+                           for a, b in ((0, 1), (1, 2), (2, 3), (3, 0))], 0)
+    return (np.concatenate([patch, edge], 0),
+            np.concatenate([rgb, np.zeros((len(edge), 3), np.uint8)], 0))
+
+
 def _save_clench_debug_tries(frame_dir, frame_id, clench_by_mask, mask_ray_records,
                              bgr, scene_depth, W, H, args):
     """Frame-0 debug: for EVERY big mask, dump each sampled pillar-pair try -- one RGB image
@@ -11998,8 +13183,65 @@ def _save_clench_debug_tries(frame_dir, frame_id, clench_by_mask, mask_ray_recor
             print(_hn, flush=True)
         for _al in (rec or {}).get("angle_par_log") or []:   # every ANGLE-par decision: ang vs tol
             print(_al, flush=True)
+        # ANGLE GATE reference direction (dir3_trusted): saved as a GREEN ARROW inside every
+        # try ply below (through the try quad's centroid, along the gate-predicted orientation).
+        _d3 = (rec or {}).get("dir3_trusted")
+        if _d3 is None:            # say WHY there is no green arrow instead of silently skipping
+            _er = (rec or {}).get("pin_edges_real")
+            if _er is not None:
+                _s = " ".join(f"{k}={'Y' if v else 'N'}" for k, v in _er.items())
+                print(f"[angle-gate] mask {int(bi)}: NO trusted direction -> no arrow "
+                      f"(edge fits: {_s})", flush=True)
+        _tries = (info or {}).get("debug_tries") or []
+        _t0c = next((t for t in _tries if "corners" in t), None)   # skip span-fail entries
+        _Cref = (np.asarray(res[0], np.float64) if res is not None else
+                 (np.asarray(_t0c["corners"], np.float64) if _t0c is not None else None))
+        d3u = None
+        if _d3 is not None:
+            d3u = np.asarray(_d3, np.float64).copy(); d3u[1] = 0.0
+            _n3 = float(np.linalg.norm(d3u))
+            d3u = (d3u / _n3) if _n3 > 1e-9 else None
+        # STANDALONE green arrow ply (per mask): JUST the gate-predicted orientation arrow,
+        # through the reference quad's centroid -- to composite on its own in a viewer
+        if d3u is not None and _Cref is not None:
+            _actr = _Cref.mean(0)
+            _aL = max(0.75 * float(np.linalg.norm(_Cref[1] - _Cref[0])), 1.0)
+            _atip = _actr + d3u * _aL / 2
+            _aperp = np.array([-d3u[2], 0.0, d3u[0]], np.float64)
+            _asegs = [(_actr - d3u * _aL / 2, _atip)]
+            for _s in (+1.0, -1.0):
+                _asegs.append((_atip, _atip - 0.18 * _aL * d3u + _s * 0.10 * _aL * _aperp))
+            _att = np.linspace(0.0, 1.0, 200, dtype=np.float32)[:, None]
+            _ap_, _ac_ = [], []
+            for (_pa, _pb) in _asegs:
+                _sg = (np.asarray(_pa)[None, :] * (1 - _att)
+                       + np.asarray(_pb)[None, :] * _att).astype(np.float32)
+                _ap_.append(_sg)
+                _ac_.append(np.tile(np.array([0, 140, 0], np.uint8), (len(_sg), 1)))   # DARK green
+            _save_points_ply(os.path.join(out, f"mask{int(bi):02d}_angle_gate_arrow.ply"),
+                             np.concatenate(_ap_, 0), np.concatenate(_ac_, 0))
         for t in (info or {}).get("debug_tries") or []:
             jj = int(t.get("j", 0))                         # j<0 marks a one-pillar try (not a vert pair)
+            if t.get("span_fail"):                          # quad could not form: save the PILLAR BOXES
+                _sp_p, _sp_c = [], []                       # only, tagged spanfail (no plane/png)
+                for (_blo, _bhi) in (t.get("pillar_boxes") or []):
+                    _blo = np.asarray(_blo, np.float32) - 0.08
+                    _bhi = np.asarray(_bhi, np.float32) + 0.08
+                    _c8 = [np.array([x_, y_, z_], np.float32) for x_ in (_blo[0], _bhi[0])
+                           for y_ in (_blo[1], _bhi[1]) for z_ in (_blo[2], _bhi[2])]
+                    _tt = np.linspace(0.0, 1.0, 90, dtype=np.float32)[:, None]
+                    for _a, _b in ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6),
+                                   (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)):
+                        _sg = _c8[_a][None, :] * (1 - _tt) + _c8[_b][None, :] * _tt
+                        _sp_p.append(_sg.astype(np.float32))
+                        _sp_c.append(np.repeat(c.reshape(1, 3), len(_sg), 0).astype(np.uint8))
+                if _sp_p:
+                    _save_points_ply(
+                        os.path.join(out, f"mask{int(bi):02d}_pair{t['i']:02d}{t['j']:02d}_spanfail.ply"),
+                        np.concatenate(_sp_p, 0), np.concatenate(_sp_c, 0))
+                print(f"    pair({t['i']},{t['j']}): SPAN-FAIL (quad could not form; "
+                      f"pillar boxes saved)", flush=True)
+                continue
             # UNIQUE per-try slot so every try gets its own file (no overwrite): n = normal-dir,
             # b = borrow, h = horizontal bar, pairIJ = vertical pillar pair.
             if jj == -4:   slot = f"n{t['i']:02d}"
@@ -12007,7 +13249,19 @@ def _save_clench_debug_tries(frame_dir, frame_id, clench_by_mask, mask_ray_recor
             elif jj == -1: slot = f"b{t['i']:02d}"
             elif jj < 0:   slot = f"o{t['i']:02d}"
             else:          slot = f"pair{t['i']:02d}{t['j']:02d}"
-            tag = f"mask{int(bi):02d}_{slot}_{'ss' if t['passed'] else 'fail'}"
+            # ANGLE ERROR vs the gate-predicted orientation + OCC SPILL, straight in the
+            # filename so tries sort/read as a demonstration of both failure axes.
+            _tang = None
+            if d3u is not None:
+                _rcq = np.asarray(t.get("ray_corners", t["corners"]), np.float64)
+                _te = _rcq[1] - _rcq[0]; _te[1] = 0.0
+                _tn = float(np.linalg.norm(_te))
+                if _tn > 1e-9:
+                    _tang = float(np.degrees(np.arccos(
+                        np.clip(abs(float((_te / _tn) @ d3u)), 0.0, 1.0))))
+            tag = (f"mask{int(bi):02d}_{slot}_{'ss' if t['passed'] else 'fail'}"
+                   + (f"_ang{_tang:.0f}" if _tang is not None else "")
+                   + f"_occ{t['occ']*100:.0f}")
             vis = _render_plane_occlusion_image(bgr, [{"corners": t["corners"], "color_bgr": cbgr}],
                                                 scene_depth, int(W), int(H), pix,
                                                 thick=float(getattr(args, "clench_plane_thickness_m", 0.2)))
@@ -12015,10 +13269,37 @@ def _save_clench_debug_tries(frame_dir, frame_id, clench_by_mask, mask_ray_recor
             # ONE PLY per try = the PLANE PATCH ONLY (mask color), in the RAY-CORNER shape (corners sit
             # ON the mask rays) so the true, possibly-unequal vertical side lengths are visible. (Green
             # inside-mask / red occluded points intentionally NOT saved -- plane only.)
-            patch = _make_plane_patch_from_quad_corners(
-                t.get("ray_corners", t["corners"]), su, sv).astype(np.float32)
-            rgb = np.repeat(c.reshape(1, 3), len(patch), axis=0).astype(np.uint8)
-            _save_points_ply(os.path.join(out, f"{tag}.ply"), patch, rgb)
+            if os.environ.get("GK_PLANE_PRETTY", ""):
+                patch, rgb = _pretty_plane_pts(t.get("ray_corners", t["corners"]), su, sv, c)
+            else:
+                patch = _make_plane_patch_from_quad_corners(
+                    t.get("ray_corners", t["corners"]), su, sv).astype(np.float32)
+                rgb = np.repeat(c.reshape(1, 3), len(patch), axis=0).astype(np.uint8)
+            # + the MAKER PILLAR bboxes (the pillars/bar this try's plane was built from),
+            #   wireframes in the mask's OWN color, saved INTO the same try ply
+            _bxp, _bxc = [patch], [rgb]
+            for (_blo, _bhi) in (t.get("pillar_boxes") or []):
+                _blo = np.asarray(_blo, np.float32) - 0.08          # same standoff as pillar_bboxes
+                _bhi = np.asarray(_bhi, np.float32) + 0.08
+                _c8 = [np.array([x_, y_, z_], np.float32) for x_ in (_blo[0], _bhi[0])
+                       for y_ in (_blo[1], _bhi[1]) for z_ in (_blo[2], _bhi[2])]
+                _tt = np.linspace(0.0, 1.0, 90, dtype=np.float32)[:, None]
+                for _a, _b in ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7),
+                               (0, 4), (1, 5), (2, 6), (3, 7)):
+                    _sg = _c8[_a][None, :] * (1 - _tt) + _c8[_b][None, :] * _tt
+                    _bxp.append(_sg.astype(np.float32))
+                    _bxc.append(np.repeat(c.reshape(1, 3), len(_sg), 0).astype(np.uint8))
+            # + the 4 QUAD RAYS (camera apex -> each quad corner), in the BIG MASK's color
+            _rcq2 = np.asarray(t.get("ray_corners", t["corners"]), np.float64).reshape(-1, 3)
+            _ttr = np.linspace(0.02, 1.0, 150, dtype=np.float32)[:, None]
+            for _k4 in range(min(4, len(_rcq2))):
+                _sg = (_ttr * _rcq2[_k4][None, :]).astype(np.float32)
+                _bxp.append(_sg)
+                _bxc.append(np.repeat(c.reshape(1, 3), len(_sg), 0).astype(np.uint8))
+            # (angle-gate arrow NOT embedded here -- it is saved standalone per mask as
+            #  mask##_angle_gate_arrow.ply)
+            _save_points_ply(os.path.join(out, f"{tag}.ply"),
+                             np.concatenate(_bxp, 0), np.concatenate(_bxc, 0))
             C = np.asarray(t["corners"], np.float32)      # [TL, TR, BR, BL]  (the placed plane)
             vL = np.linalg.norm(C[0] - C[3]); hT = np.linalg.norm(C[0] - C[1])
             o1 = t.get("occ1", float("nan")); o2 = t.get("occ2", float("nan"))
@@ -12072,8 +13353,10 @@ def _save_clench_debug_tries(frame_dir, frame_id, clench_by_mask, mask_ray_recor
             _px = t.get("par_px")
             if _px is not None:
                 par_str += f" px={_px:.0f}"
-            print(f"    {pair_txt}: plane={hT:.2f}x{vL:.2f}m  {occ_str}  "
-                  f"par_ok={t['par_ok']} {par_str} {floor_str} passed={t['passed']} "
+            _ang_str = f"  ang_err={_tang:.1f}deg" if _tang is not None else ""
+            _why = f" why[{t['why']}]" if t.get("why") else ""
+            print(f"    {pair_txt}: plane={hT:.2f}x{vL:.2f}m  {occ_str}{_ang_str}  "
+                  f"par_ok={t['par_ok']} {par_str} {floor_str} passed={t['passed']}{_why} "
                   f"cov={t['cov']*100:.0f}%{_cl_str}", flush=True)
 
 
@@ -14102,10 +15385,25 @@ def process_frame(
     doorway_prompt_feats: List[Dict] = None,
 ) -> Dict[str, float]:
     timings: Dict[str, float] = {}
+    # GK_EMPH_FRAME=N: the GK_EMPH_RGB emphasis renders apply ONLY on frame N. We gate by
+    # clearing/restoring GK_EMPH_RGB per frame (all emphasis checks read that env var).
+    _ef = os.environ.get("GK_EMPH_FRAME", "")
+    if _ef:
+        if int(_ef) == int(frame_id):
+            if os.environ.get("_GK_EMPH_RGB_SAVED"):
+                os.environ["GK_EMPH_RGB"] = os.environ["_GK_EMPH_RGB_SAVED"]
+        else:
+            if os.environ.get("GK_EMPH_RGB"):
+                os.environ["_GK_EMPH_RGB_SAVED"] = os.environ["GK_EMPH_RGB"]
+            os.environ.pop("GK_EMPH_RGB", None)
     _minimal = bool(getattr(args, "save_minimal", False))   # ONE topdown PNG per frame; skip other saves
     frame_dir = os.path.join(out_root, f"frame_{frame_id:06d}")
     if not _minimal:                                       # minimal: FLAT out_dir, no frame folders
         os.makedirs(frame_dir, exist_ok=True)
+    # WORLD-coordinate debug plys: load this frame's pose UP FRONT and arm the global saver switch
+    # (every _save_points_ply call below writes cam->world raw instead of camera/viewer frame).
+    global _WORLD_SAVE_POSE
+    _WORLD_SAVE_POSE = _load_frame_pose(ply_path_in)
 
     bgr = cv2.imread(rgb_path)
     if bgr is None:
@@ -14166,6 +15464,15 @@ def process_frame(
     t0 = time.perf_counter()
     ply_xyz_raw, ply_rgb_raw = load_ply_xyzrgb(ply_path_in)
     ply_xyz_raw = np.asarray(ply_xyz_raw, dtype=np.float32)
+    if bool(getattr(args, "cloud_world_frame", False)):
+        # WORLD-frame recordings (registered scans in map coords): exact inverse of the
+        # viewer->world chain with this frame's pose -> downstream unchanged.
+        _wp = _load_frame_pose(ply_path_in)
+        if _wp is None:
+            raise RuntimeError(f"--cloud-world-frame needs pose_XXXXXX.txt next to {ply_path_in}")
+        _Rb, _T = _wp
+        ply_xyz_raw = ((((ply_xyz_raw.astype(np.float64) - _T[None, :]) @ _Rb)
+                        - _T_STATIC) @ _R_STATIC).astype(np.float32)
     timings["LOAD scene cloud PLY"] = time.perf_counter() - t0     # input disk I/O, not algorithm
 
     t0 = time.perf_counter()
@@ -14475,6 +15782,16 @@ def process_frame(
             bgr, big_idx, mask_ray_records, W, H)
     timings["SAVE mask raypoints"] = time.perf_counter() - t0s
 
+    # PURE RGB pano + LiDAR cloud projected into the 2D pano (depth-colored dots, black bg)
+    if not _minimal:
+        cv2.imwrite(os.path.join(frame_dir, f"rgb_frame{frame_id:06d}.png"), bgr)
+        _lv = np.zeros((H, W, 3), np.uint8)
+        _rn = (255.0 * (1.0 - np.clip(np.asarray(rr, np.float32) / 12.0, 0.0, 1.0))).astype(np.uint8)
+        _lc = cv2.applyColorMap(_rn.reshape(-1, 1), cv2.COLORMAP_JET).reshape(-1, 3)
+        _lv[np.clip(vi, 0, H - 1), np.clip(ui, 0, W - 1)] = _lc
+        _lv = cv2.dilate(_lv, np.ones((2, 2), np.uint8))       # 1px dots -> visible
+        cv2.imwrite(os.path.join(frame_dir, f"lidar_2d_frame{frame_id:06d}.png"), _lv)
+
     # BINARY union of all big glass masks (for external consumers, e.g. GlassRecon mask input).
     t0s = time.perf_counter()
     _union_bin = np.zeros((H, W), np.uint8)
@@ -14482,6 +15799,16 @@ def process_frame(
         _union_bin |= big_masks_full[bi].astype(np.uint8)
     os.makedirs(frame_dir, exist_ok=True)   # --save-minimal skips creating it; imwrite fails silently
     cv2.imwrite(os.path.join(frame_dir, f"sam3_glassmask_frame{frame_id:06d}.png"), _union_bin * 255)
+    if os.environ.get("GK_SILH_TPL_DIR", ""):   # paper-figure silhouette templates (360 curves)
+        try:
+            _save_silhouette_templates(os.environ["GK_SILH_TPL_DIR"], frame_id, bgr,
+                                       big_idx, mask_ray_records, args, W, H)
+        except Exception as _e:
+            print(f"  (silhouette templates skipped: {_e})")
+    if os.environ.get("GK_DUMP_MASKS", ""):  # per-BIG-mask binary PNGs (paper-figure tooling)
+        for bi in [int(x) for x in big_idx]:
+            cv2.imwrite(os.path.join(frame_dir, f"bigmask_{bi:02d}_frame{frame_id:06d}.png"),
+                        big_masks_full[bi].astype(np.uint8) * 255)
 
     # Save big-mask overlay PNG (colored masks + 4 ray corner targets) to inspect masks.
     if not _minimal:
@@ -14492,6 +15819,8 @@ def process_frame(
         mask_ray_records=mask_ray_records,
         door_declared=door_declared,
     )
+      # MASK BIN CROP visuals: the seed-projection bin band per big mask (cropped)
+      _save_mask_bin_crops(frame_dir, frame_id, bgr, big_masks_full, mask_ray_records, args)
       # 360 CURVE-REPAIR overlay: silhouette curves + pre/post corners + repair verdict per mask
       # (only meaningful on the 360 path; the pinhole path has no curve pipeline).
       if _PINHOLE is None and bool(getattr(args, "corner_curve_repair", False)):
@@ -14560,11 +15889,112 @@ def process_frame(
     if _w[0].size:
         occ_scene[_uvw[_w][:, 1], _uvw[_w][:, 0]] = _rw[_w]
     args.clench_debug_tries = not _minimal                # per-try records (skipped in minimal: faster)
+    # PER-SMALL quads: for owned smalls that actually carry seeds, compute their OWN corner-ray
+    # quad so small-derived bar candidates are par-checked against the pane's own silhouette
+    # (not the possibly-degenerate quad of an over-merged big mask).
+    _sm_seed_count: Dict[int, int] = {}
+    for _r in seed_records:
+        _si = int(_r.get("mask_idx", -1))
+        if _si >= 0:
+            _sm_seed_count[_si] = _sm_seed_count.get(_si, 0) + 1
+    _sm_min = int(getattr(args, "clench_h_min_pts", 5))
+    _sm_want = sorted({si for bi in big_idx for si in (big_owned_small or {}).get(int(bi), [])
+                       if _sm_seed_count.get(int(si), 0) >= _sm_min
+                       and int(si) not in big_masks_full and int(si) < len(all_masks)})
+    small_ray_records = {}
+    if _sm_want:
+        _sm_masks = {int(si): cv2.resize(all_masks[int(si)].astype(np.uint8), (W, H),
+                                         interpolation=cv2.INTER_NEAREST).astype(bool)
+                     for si in _sm_want}
+        small_ray_records = _build_mask_corner_ray_records(
+            small_idx=list(_sm_masks.keys()), small_masks_full=_sm_masks, W=W, H=H, args=args)
     clench_by_mask, _clench_seeds, horiz_by_mask, pillar_timings = _compute_all_clench(
         big_idx, mask_ray_records, seed_records, args,
         big_masks_full=big_masks_full, scene_depth=occ_scene, W=W, H=H, pc_xyz=pc_xyz,
-        floor_xyz=floor_gate_xyz, floor_mask=floor_mask_full)
+        floor_xyz=floor_gate_xyz, floor_mask=floor_mask_full, small_ray_records=small_ray_records)
     timings["Clench plane fit"] = time.perf_counter() - t0
+    # EXTEND-FULL-MASK knob: widen each solved quad over mask components dropped by the
+    # largest-component cleaning (thin mullion/occluder splits), on the already-solved plane.
+    if bool(getattr(args, "extend_full_mask", False)):
+        _egap = int(getattr(args, "extend_mask_gap_px", 40))
+        for _bi in [int(x) for x in big_idx]:
+            _r = clench_by_mask.get(_bi)
+            if _r is None or _r[0] is None or _bi >= len(all_masks):
+                continue
+            _res, _info = _r
+            _orig = cv2.resize(np.asarray(all_masks[_bi]).astype(np.uint8), (W, H),
+                               interpolation=cv2.INTER_NEAREST).astype(bool)
+            _cleanm = big_masks_full.get(_bi)
+            if _cleanm is None:
+                continue
+            _newc = _extend_quad_to_full_mask(_res[0], _orig, _cleanm, W, H, gap_px=_egap)
+            if _newc is not _res[0]:
+                _res = (_newc,) + tuple(_res[1:])
+                if isinstance(_info, dict) and _info.get("ray_corners") is not None:
+                    _info["ray_corners"] = _extend_quad_to_full_mask(
+                        _info["ray_corners"], _orig, _cleanm, W, H, gap_px=_egap)
+                clench_by_mask[_bi] = (_res, _info)
+    if os.environ.get("GK_FALLBACK_PROBE", ""):   # small-mask-fallback COST PROBE (log only)
+        _failed = [int(bi) for bi in big_idx if clench_by_mask.get(int(bi), (None,))[0] is None]
+        _n_sm = sum(len((big_owned_small or {}).get(int(bi), [])) for bi in _failed)
+        print(f"[fbprobe] frame={frame_id} bigs={len(big_idx)} failed={len(_failed)} "
+              f"fallback_smalls={_n_sm} clench_s={timings['Clench plane fit']:.3f}", flush=True)
+
+    # SMALL-MASK FALLBACK (capped): a failed big mask retries with the LARGEST K small masks it
+    # owns (area-gated). The smalls run the identical machinery -- own ray records, re-owned seed
+    # subset, pillars, clench, all gates -- and successful planes join big_idx for the tracker.
+    if bool(getattr(args, "clench_small_fallback", False)):
+        _t_fb = time.perf_counter()
+        _fb_K = int(getattr(args, "small_fallback_topk", 2))
+        _fb_min_a = int(getattr(args, "small_fallback_min_area_px", 1500))
+        _failed = [int(bi) for bi in big_idx if clench_by_mask.get(int(bi), (None,))[0] is None]
+        _fb_masks, _fb_ids = {}, []
+        for bi in _failed:
+            _cands = []
+            for si in (big_owned_small or {}).get(int(bi), []):
+                si = int(si)
+                if si in big_masks_full or si in _fb_masks or si >= len(all_masks):
+                    continue
+                _m = cv2.resize(all_masks[si].astype(np.uint8), (W, H),
+                                interpolation=cv2.INTER_NEAREST).astype(bool)
+                _a = int(_m.sum())
+                if _a < _fb_min_a:
+                    continue
+                _cands.append((_a, si, _m))
+            _cands.sort(key=lambda x: -x[0])
+            for _a, si, _m in _cands[:_fb_K]:
+                _fb_masks[si] = _m
+                _fb_ids.append(si)
+        _n_placed = 0
+        if _fb_ids:
+            _fb_rays = _build_mask_corner_ray_records(
+                small_idx=_fb_ids, small_masks_full=_fb_masks, W=W, H=H, args=args)
+            _fb_seeds = []
+            for rec in seed_records:
+                _u, _v = int(rec["uv"][0]), int(rec["uv"][1])
+                if not (0 <= _v < H and 0 <= _u < W):
+                    continue
+                for si in _fb_ids:
+                    if _fb_masks[si][_v, _u]:
+                        _r2 = dict(rec)
+                        _r2["owner_big_idx"] = si
+                        _r2["owner_big_idxs"] = [si]
+                        _fb_seeds.append(_r2)
+            _fb_clench, _, _fb_horiz, _ = _compute_all_clench(
+                list(_fb_ids), _fb_rays, _fb_seeds, args,
+                big_masks_full=_fb_masks, scene_depth=occ_scene, W=W, H=H, pc_xyz=pc_xyz,
+                floor_xyz=floor_gate_xyz, floor_mask=floor_mask_full)
+            for si in _fb_ids:
+                if _fb_clench.get(si, (None,))[0] is not None:
+                    clench_by_mask[si] = _fb_clench[si]
+                    mask_ray_records[si] = _fb_rays[si]
+                    big_masks_full[si] = _fb_masks[si]
+                    horiz_by_mask[si] = _fb_horiz.get(si)
+                    big_idx.append(si)
+                    _n_placed += 1
+        timings["Small-mask fallback"] = time.perf_counter() - _t_fb
+        print(f"[smallfb] frame={frame_id} failed_bigs={len(_failed)} tried={len(_fb_ids)} "
+              f"placed={_n_placed} t={timings['Small-mask fallback']:.3f}s", flush=True)
     # REFERENCE RAYS: the 4 ROBUST rays (2 ACTUAL diagonal + 2 depth-free DERIVED facings) that the param
     # check uses, for EVERY big mask, drawn from the camera origin, one color per mask. Directions only (no
     # depth), so this exists for every mask regardless of pillars -- pass OR fail.
@@ -14737,11 +16167,40 @@ def process_frame(
         _PLANE_TRACKER = _PlaneTracker(args)
     _scene_td = scene_xyz_save if scene_xyz_save is not None else pc_xyz
     _t_upd = time.perf_counter()
+    # THIS FRAME's floor points in WORLD frame -> arms the per-cell seed-vs-floor TUG path
+    # (tug_floor/tug_seed/green cells), same as the ROS node; without it only the legacy
+    # floor_cam path runs and the global tug map stays empty.
+    try:
+        _fw_np = (_cam_to_world(np.asarray(floor_xyz, np.float32).reshape(-1, 3), _pose)
+                  if (_pose is not None and floor_xyz is not None and len(floor_xyz)) else None)
+    except NameError:
+        _fw_np = None
     _merge_logs = _PLANE_TRACKER.update_from_frame(clench_by_mask, seed_records, _pose,
                                                    mask_ray_records=mask_ray_records,
                                                    floor_cam=floor_gate_xyz, scene_cam=pc_xyz,
+                                                   floor_world=_fw_np,
                                                    glass_mask=_union_bin.astype(bool),
-                                                   img_wh=(W, H))
+                                                   img_wh=(W, H), frame_id=int(frame_id),
+                                                   rgb_bgr=bgr)
+    if _pose is not None:                # record EVERY placed quad (world) for the plane-tries ply
+        for _bi2, (_res2, _info2) in (clench_by_mask or {}).items():
+            if _res2 is None:
+                continue
+            _pc2 = (_info2 or {}).get("ray_corners", _res2[0])
+            _PLANE_TRACKER.placed_hist.append(
+                (int(frame_id), _cam_to_world(np.asarray(_pc2, np.float32), _pose).astype(np.float32)))
+    if not bool(getattr(args, "save_minimal", False)):
+        # POST-UPDATE 3D state dumps (one per frame, WORLD coordinates -- all frames' plys
+        # coexist in one viewer scene): the accumulated floor/seed tug map, and the global
+        # plane tries (SELECTED solid vs previous-3-frames gray).
+        _save_tug_map_ply(os.path.join(frame_dir, f"tug_map_frame{frame_id:06d}.ply"),
+                          _PLANE_TRACKER)
+        _save_global_plane_tries_ply(
+            os.path.join(frame_dir, f"global_plane_tries_frame{frame_id:06d}.ply"),
+            _PLANE_TRACKER)
+        _save_pillar_bboxes_ply(                          # 2 vertical + 1 horizontal pillar bboxes
+            os.path.join(frame_dir, f"pillar_bboxes_frame{frame_id:06d}.ply"),
+            big_idx, seed_records, horiz_by_mask, args, pose=_pose)
     timings["[sub] global-map update"] = time.perf_counter() - _t_upd
     # PER-FRAME GLOBAL TRACKER export (for eval): the tracker's CURRENT world planes AFTER this
     # frame's compete/merge/evict -> frame_dir/NNNNNN_glasskiller_glass.ply. Unlike planes_frame
@@ -14757,9 +16216,14 @@ def process_frame(
             _gparts.append(_make_plane_patch_from_quad_corners(_cn, 36, 36))
         _gpx = np.concatenate(_gparts).astype(np.float32) if _gparts else np.empty((0, 3), np.float32)
         # already WORLD frame -> write RAW (write_ply, NOT _save_points_ply which swaps cam->viewer);
-        # eval reads these with --pred-world-frame (no viewer_to_world).
-        write_ply_xyzrgb_ascii(os.path.join(frame_dir, f"{frame_id:06d}_glasskiller_glass.ply"),
-                               _gpx, np.tile([80, 200, 255], (len(_gpx), 1)).astype(np.uint8))
+        # eval reads these with --pred-world-frame (no viewer_to_world). BINARY: the ascii dump
+        # cost ~0.15s/frame and made eval parse 8GB of text per cell.
+        _bp = os.path.join(frame_dir, f"{frame_id:06d}_glasskiller_glass.ply")
+        with open(_bp, "wb") as _bf:
+            _bf.write((f"ply\nformat binary_little_endian 1.0\nelement vertex {len(_gpx)}\n"
+                       "property float x\nproperty float y\nproperty float z\n"
+                       "end_header\n").encode("ascii"))
+            _bf.write(np.ascontiguousarray(_gpx, dtype="<f4").tobytes())
     try:                                               # succinct per-frame merge log (appended)
         with open(os.path.join(out_root, "plane_tracker_log.txt"), "a") as _lf:
             _nfx = sum(1 for _t in _PLANE_TRACKER.planes if _t.fixed)
@@ -14809,43 +16273,92 @@ def process_frame(
             for _q in _vp:
                 _cxb, _czb = _q["center"]
                 _pillars_cam.append((float(_cxb), float(_czb)))
-        _left_lines = []; _left_rays = []                  # this frame's planes (native camera frame)
-        for _bi, (_res, _inf) in clench_by_mask.items():
-            if _res is None:
-                continue
-            _lc, _rc = _plane_ground_line_cam(_res[0])
-            _rec = mask_ray_records.get(int(_bi))
-            _crgb = np.asarray(_rec["color_rgb"], np.uint8).reshape(3) if _rec is not None else np.array([0, 0, 255], np.uint8)
-            _col = (int(_crgb[2]), int(_crgb[1]), int(_crgb[0]))
-            _la = (float(_lc[0]), float(_lc[2])); _ra = (float(_rc[0]), float(_rc[2]))
-            _left_lines.append((_la, _ra, _col, False, f"m{int(_bi)}"))   # mask number label (red)
-            _left_rays.append(((0.0, 0.0), _la, _ra, _col))            # apex = current camera (view center)
-        _left = _render_topdown_cam_view(_scene_td, _seed_nums, _left_lines, args,
-                                         f"current frame planes + rays  |  vertical pillars: {len(_pillars_cam)}",
-                                         ray_sets=_left_rays, grid_lines_cam=_grid_lines_cam,
-                                         pillar_cells_cam=_pillars_cam)
+        # ── MERGED single view: GLOBAL planes (solid) + this frame's LOST-compete planes (dotted)
+        #    with "snew vs strk" seed counts on every line that competed. Title: global plane map. ──
+        _cvis = getattr(_PLANE_TRACKER, "_compete_vis", []) or []
+        _ray_by_pid = {}                                    # track pid -> its ray tuple (drawn only if circled)
+        _mid_by_pid = {}                                    # track pid -> its cam-XZ line midpoint
+        # style: winners GREEN solid, in-compete RED dotted, ONE circled compete, BLACK bg;
+        # scene dots / grid / rays keep their original colors
         _right_lines = []; _right_rays = []; _nfix = 0      # global merged planes (world -> this camera)
         for _tp in _PLANE_TRACKER.planes:
             _nfix += int(_tp.fixed)
             _pc = _world_to_cam(np.stack([_tp.apex, _tp.p0, _tp.p1]), _pose)   # apex + L + R -> camera XZ
             _ap = (float(_pc[0][0]), float(_pc[0][2]))
             _la = (float(_pc[1][0]), float(_pc[1][2])); _ra = (float(_pc[2][0]), float(_pc[2][2]))
-            _right_lines.append((_la, _ra, _tp.color, _tp.fixed, f"m{_tp.mask}"))   # winning mask number (red)
-            _right_rays.append((_ap, _la, _ra, _tp.color))
+            _mid_by_pid[_tp.pid] = (0.5 * (_la[0] + _ra[0]), 0.5 * (_la[1] + _ra[1]))
+            _right_lines.append((_la, _ra, (0, 220, 0), _tp.fixed, None))  # winners: ALL GREEN, no label
+            _ray_by_pid[_tp.pid] = (_ap, _la, _ra, _tp.color)   # rays added later, CIRCLED pair only
+        _lost_mids = []                                     # (cam-XZ mid, compete entry) of the dotted lines
+        for _e in _cvis:                                    # in-compete (lost) planes: DOTTED RED lines
+            if not _e.get("lost"):
+                continue
+            _pc = _world_to_cam(np.stack([_e["w0"], _e["w1"]]), _pose)
+            _la = (float(_pc[0][0]), float(_pc[0][2])); _ra = (float(_pc[1][0]), float(_pc[1][2]))
+            _right_lines.append((_la, _ra, (0, 0, 255), False, None, True))  # dotted, no labels
+            _e["_cam_ray"] = ((0.0, 0.0), _la, _ra, (0, 0, 255))    # drawn only if this compete is circled
+            _lost_mids.append(((0.5 * (_la[0] + _ra[0]), 0.5 * (_la[1] + _ra[1])), _e))
+        # ONE circled competition per frame (frame-seeded random pick), YELLOW, no text;
+        # ray casts are drawn ONLY for the circled pair (loser from the camera + its track)
+        _cc = []
+        _cc_world = []
+        _cc_sel = None
+        _cands = _lost_mids + [(_mid_by_pid.get(_e2.get("pid")), _e2) for _e2 in _cvis
+                               if not _e2.get("lost") and _e2.get("strk") is not None
+                               and _mid_by_pid.get(_e2.get("pid")) is not None]
+        _cands = [x for x in _cands if x[1].get("strk") is not None]
+        _rng_cc = np.random.default_rng(int(frame_id))
+        _rng_cc.shuffle(_cands)
+        for (_mn, _e) in _cands[:1]:
+            _mt = _mid_by_pid.get(_e.get("pid"))
+            _ctr2 = (0.5 * (_mn[0] + _mt[0]), 0.5 * (_mn[1] + _mt[1])) if _mt is not None else _mn
+            _rad = (max(1.0, 0.6 * float(np.hypot(_mn[0] - _mt[0], _mn[1] - _mt[1])) + 0.8)
+                    if _mt is not None else 1.2)
+            _cc.append((_ctr2[0], _ctr2[1], _rad))
+            if _e.get("_cam_ray") is not None:              # circled loser's rays
+                _right_rays.append(_e["_cam_ray"])
+            if _e.get("pid") in _ray_by_pid:                # circled defending track's rays
+                _right_rays.append(_ray_by_pid[_e["pid"]])
+            _wm = (0.5 * (_e["w0"] + _e["w1"]))
+            _twp = next((0.5 * (tp.p0 + tp.p1) for tp in _PLANE_TRACKER.planes
+                         if tp.pid == _e.get("pid")), None)
+            _cw = (0.5 * (np.asarray(_wm, np.float64) + np.asarray(_twp, np.float64))
+                   if _twp is not None else np.asarray(_wm, np.float64))
+            _cc_world.append((float(_cw[_gi]), float(_cw[_gj]), _rad))
+            _cc_sel = _e
         _lock_cells_cam = []                                # DOORWAY-locked world cells -> this camera XZ (red)
         for (_ci, _cj) in _PLANE_TRACKER.doorway_locked_cells():
             _wp = np.zeros(3, np.float64); _wp[_gi] = (_ci + 0.5) * _bm; _wp[_gj] = (_cj + 0.5) * _bm; _wp[_g3] = _cz
             _ccl = _world_to_cam(_wp[None, :], _pose)[0]
             _lock_cells_cam.append((float(_ccl[0]), float(_ccl[2])))
-        _right = _render_topdown_cam_view(_scene_td, _seed_nums, _right_lines, args,
-                                          f"global merged in view: {len(_PLANE_TRACKER.planes)} ({_nfix} fixed)  "
-                                          f"doorway-locked cells: {len(_lock_cells_cam)}",
+        _panel = _render_topdown_cam_view(_scene_td, _seed_nums, _right_lines, args,  # seed counts ON
+                                          "global plane map",
                                           ray_sets=_right_rays, grid_lines_cam=_grid_lines_cam,
-                                          mark_cells_cam=_lock_cells_cam)
-        _panel = _topdown_panel(_left, _right, "CURRENT FRAME", "GLOBAL ACCUMULATED (in view)")
+                                          mark_cells_cam=_lock_cells_cam,
+                                          pillar_cells_cam=_pillars_cam,
+                                          compete_circle=_cc)
         panel_dir = out_root if _minimal else os.path.join(out_root, "top_down_panel")
         os.makedirs(panel_dir, exist_ok=True)
         cv2.imwrite(os.path.join(panel_dir, f"topdown_panel_frame{frame_id:06d}.png"), _panel)
+        if not _minimal:      # GLOBAL whole-map version of the same compete/absorb view (world frame)
+            # ACCUMULATED global scene cloud (world, 12cm voxel-dedup): grows over the run so the
+            # global view shows the WHOLE map swept so far, not just the current frame's cloud
+            _sw_glob = getattr(_PLANE_TRACKER, "_gscene_pts", None)
+            if _pose is not None and _scene_td is not None and len(_scene_td):
+                _swf = _cam_to_world(np.asarray(_scene_td, np.float32).reshape(-1, 3)[::3], _pose)
+                _allp = _swf if _sw_glob is None else np.concatenate([_sw_glob, _swf], 0)
+                _kk = np.floor(_allp / 0.12).astype(np.int64)
+                _hh2 = _kk[:, 0] * 73856093 + _kk[:, 1] * 19349663 + _kk[:, 2] * 83492791
+                _, _ui = np.unique(_hh2, return_index=True)
+                _sw_glob = _allp[_ui].astype(np.float32)
+                if len(_sw_glob) > 1_200_000:               # hard cap (long runs)
+                    _sw_glob = _sw_glob[::2]
+                _PLANE_TRACKER._gscene_pts = _sw_glob
+            cv2.imwrite(os.path.join(panel_dir, f"topdown_global_frame{frame_id:06d}.png"),
+                        _render_global_topdown_planes(_PLANE_TRACKER, _cvis, int(frame_id), args,
+                                                      compete_world=_cc_world,
+                                                      scene_world=_sw_glob,
+                                                      compete_sel=(_cc_sel if _cc else None)))
         # FLOOR + GLOBAL-PLANES view (separate PNG): DENSE colored floor grid (no numbers) +
         # ONLY the updated global planes. GREEN floor / PURPLE seed-contested / ORANGE obstacle.
         _seed_arr = (np.stack([np.asarray(r["pt"], np.float32) for r in seed_records])
@@ -15025,12 +16538,18 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 
     ap.add_argument("--habitat-dir", required=True)
-    ap.add_argument("--out-dir", default="glass_killer_pipeline_out")
+    ap.add_argument("--out-dir", default="batch_bigmask_contact_vertical_lines_planes_out")
     ap.add_argument("--max-samples", type=int, default=10)
     ap.add_argument("--frame-stride", type=int, default=1,
                     help="Process every Nth frame (0, N, 2N, ...); applied before --max-samples")
     ap.add_argument("--start-frame", type=int, default=0,
                     help="Skip all frames with id < this (start processing from this frame); applied before --frame-stride and --max-samples")
+    ap.add_argument("--skip-frame-ranges", default="",
+                    help="Comma list of frame-id ranges to EXCLUDE (e.g. '266-283,450-451'); drops bad pose segments")
+    ap.add_argument("--track-obst-from-scene", dest="track_obst_from_scene", action="store_true",
+                    default=False,
+                    help="OBSTACLE cells from the scene cloud (points 0.2-2.0m above local floor); the "
+                         "batch replay has no /terrain_map, so this is how the global map gets orange")
 
     ap.add_argument("--student", action="store_true")
     ap.add_argument("--ckpt-path", default="")
@@ -15227,7 +16746,7 @@ def parse_args() -> argparse.Namespace:
                          "crosses (fill ~0.7-1+); loosely-connected scatter reads ~0.2-0.4 and is rejected")
     ap.add_argument("--clench-h-pca-ratio", type=float, default=3.0,
                     help="HORIZONTAL bar (mask-edge method): a candidate rail is accepted only if its points are strongly linear -- 1st PCA singular value >= this times the 2nd (elongation); a spread-out blob is rejected")
-    ap.add_argument("--clench-h-max-pillars", type=int, default=2,
+    ap.add_argument("--clench-h-max-pillars", type=int, default=8,
                     help="Keep at most this many horizontal bars per big mask (lowest + highest)")
     ap.add_argument("--clench-h-open-dot-min", type=float, default=0.5,
                     help="TOP-DOWN horizontal bar: |line-direction . mask-opening-chord| must exceed this "
@@ -15273,6 +16792,15 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--clench-bar-span-az-margin-deg", type=float, default=4.0,
                     help="Long-bar azimuth-windowed coverage: extra angular margin (deg) added on each side of "
                          "the bar's span when selecting the denominator seeds")
+    ap.add_argument("--clench-h-height-from-mask", action="store_true", default=True,
+                    help="HORIZONTAL bars take their HEIGHT from the image ray box (mask top-to-bottom "
+                         "extent) instead of the seed vertical spread -- lets tall panes reach full "
+                         "height instead of being clamped to the thin bar line. Bracketed-seed cap "
+                         "still applies when seeds delimit both edges. DEFAULT ON (the seed-spread "
+                         "clamp shrank plane tops by a median 0.32m); revert with "
+                         "--no-clench-h-height-from-mask.")
+    ap.add_argument("--no-clench-h-height-from-mask", dest="clench_h_height_from_mask",
+                    action="store_false")
     ap.add_argument("--clench-h-clamp-height-floor-m", type=float, default=3.0,
                     help="HORIZONTAL-bar planes: finalize caps their height to max((1+oversize) x the seed "
                          "height extent, THIS floor). The floor keeps a sill-only mask (seeds at one level) "
@@ -15342,6 +16870,10 @@ def parse_args() -> argparse.Namespace:
                     help="Disable the floor-touch gate (touch %% is still computed and logged, just never rejects)")
     ap.add_argument("--clench-floor-touch-radius-m", type=float, default=0.10,
                     help="Floor-touch gate: a width-sample column 'touches' the floor if a floor point lies within this EXACT top-down (X,Z) radius of it. Kept small so a thin window's floor gap (office|hallway) is NOT bridged -- the footprint over the gap reads as no-floor and the window survives")
+    ap.add_argument("--clench-fallback-side-frac", type=float, default=0.10,
+                    help="STRICTER dv/dh side-difference tolerance applied to horizontal bars whose "
+                         "facing gate is DISARMED (no trusted direction): unvouched planes must be "
+                         "clearly parallelogram-like (vouched planes keep clench_side_diff_frac).")
     ap.add_argument("--clench-floor-touch-reject-frac", type=float, default=0.10,
                     help="Floor-touch gate: reject the plane if at least this fraction of its width footprint touches the floor (10%% tolerance)")
     ap.add_argument("--clench-floor-touch-samples", type=int, default=24,
@@ -15656,6 +17188,22 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--opt-shared-cluster-t-tol-m", type=float, default=1.0,
                     help="If four ray candidates have depth span below this, require left/right cluster support")
     ap.add_argument("--opt-shared-cluster-side-margin-px", type=float, default=3.0)
+    ap.add_argument("--pinhole-quad-support", action="store_true", default=True,
+                    help="360-style pinhole quad: the solid horizontal edge orients (VP direction), "
+                         "the MASK sizes -- corners from the mask's support lines in the VP pencil "
+                         "+ extreme columns (robust percentiles). No real vertical edge needed. "
+                         "DEFAULT ON; revert to the VP-endpoint quad with --no-pinhole-quad-support.")
+    ap.add_argument("--no-pinhole-quad-support", dest="pinhole_quad_support", action="store_false")
+    ap.add_argument("--extend-full-mask", dest="extend_full_mask", action="store_true", default=False,
+                    help="Post-solve: widen each quad over SAM-mask components dropped by the "
+                         "largest-component cleaning (unprojected onto the solved plane; gap/row-band "
+                         "guarded so separate panes across a pillar are not merged).")
+    ap.add_argument("--extend-mask-gap-px", dest="extend_mask_gap_px", type=int, default=40,
+                    help="Max horizontal gap (px) between a dropped mask component and the kept one "
+                         "for the quad to extend over it (thin mullions yes, pillars no).")
+    ap.add_argument("--pinhole-quad-support-pct", type=float, default=0.5,
+                    help="Percentile trim (%%) applied to mask columns / VP-line intercepts in "
+                         "--pinhole-quad-support, so single-pixel spurs can't drag the quad.")
     ap.add_argument("--pinhole-par-yaw-tol-deg", type=float, default=0.0,
                     help="ANGLE par test fixed tolerance (deg). 0 = LENGTH-ADAPTIVE from the "
                          "area-spill model: conserv * arcsin(2*tau/L_visible), clamped [3,30] deg.")
@@ -15663,6 +17211,30 @@ def parse_args() -> argparse.Namespace:
                     help="Map tolerance tau (m) for the area-spill angle model (half a nav voxel).")
     ap.add_argument("--pinhole-par-conserv", type=float, default=0.75,
                     help="Conservative factor covering the oblique-away worst case in the spill model.")
+    ap.add_argument("--pinhole-dir-trust-min-span-px", dest="pinhole_dir_trust_min_span_px",
+                    type=float, default=140.0,
+                    help="Angle-gate DISARM threshold: support-edge pixel span below which d3 is "
+                         "considered ill-conditioned and the gate falls back to dv/dh (140 at the "
+                         "520px/rad pinhole focal; angularly rescaled for 360). 0 = NEVER disarm -- "
+                         "whenever a trusted support line / d3 exists the ANGLE test judges (no "
+                         "dv/dh fallback for trusted masks).")
+    ap.add_argument("--cloud-world-frame", dest="cloud_world_frame", action="store_true",
+                    default=False, help="input cloud_*.ply are WORLD/map-frame registered-scan "
+                    "stacks (new capture format); inverse-transform to viewer at load.")
+    ap.add_argument("--pinhole-edge-border-inlier-frac", dest="pinhole_edge_border_inlier_frac",
+                    type=float, default=0.25,
+                    help="Reject a RANSAC edge line when more than this fraction of its inliers "
+                         "hug ANY image border (frustum, not pane edge). >1.0 disables (pre-0905 behavior).")
+    ap.add_argument("--no-pinhole-vp-truncate", dest="pinhole_vp_truncate", action="store_false",
+                    default=True,
+                    help="Disable the VP-in-pane truncate-and-retry (deep-oblique wall recovery); "
+                         "pre-0905 behavior for A/B parity.")
+    ap.add_argument("--dir-trust-min-cond", dest="dir_trust_min_cond", type=float, default=0.02,
+                    help="Min CONDITIONING |ra_u x rb_u| * |n_u x g| a support edge needs before its "
+                         "depth-free direction may orient a trusted quad (0 at the camera-height "
+                         "degeneracy / zero span; noise-d3 ~ px-noise/cond). Pinhole: a low-cond edge "
+                         "yields to the next candidate; 360: top AND bottom edges compete, best "
+                         "passing cond wins; none passing -> mask untrusted (classic dv/dh).")
     ap.add_argument("--save-planes-min", action="store_true", default=False,
                     help="With --save-minimal: still save planes_frameNNNNNN.ply per frame (for eval).")
     ap.add_argument("--save-global-planes-per-frame", action="store_true", default=False,
@@ -15684,6 +17256,9 @@ def parse_args() -> argparse.Namespace:
                          "2.9 = 5%% (faster).")
     ap.add_argument("--track-sweep-cal-checks", type=int, default=3,
                     help="Bias-calibration burn-in checks before sweep evidence counts (2 = faster).")
+    ap.add_argument("--track-tug-max", dest="track_tug_max", type=int, default=2,
+                    help="Seed-vs-floor tug counter clamp [0,N]; opposite evidence decrements. "
+                         "2 (default) flips a committed cell one hit sooner than the old 3.")
     ap.add_argument("--track-reproject-evict", dest="track_reproject_evict", action="store_true",
                     default=False, help="Enable the tracker's reprojection-spill test (the ros node's "
                                         "reproject_evict param; production runs it ON at 0.20/x2).")
@@ -15691,6 +17266,8 @@ def parse_args() -> argparse.Namespace:
                     help="Reproj-spill fraction counted as a hit (ros node production: 0.20).")
     ap.add_argument("--track-spill-persist", type=int, default=3,
                     help="Consecutive spill hits to evict (ros node production: 2).")
+    ap.add_argument("--track-place-dist-max", dest="track_place_dist_max_m", type=float, default=10.0,
+                    help="Never place a plane farther than this (m) from the robot.")
     ap.add_argument("--track-spill-dist-max", dest="track_spill_dist_max_m", type=float, default=8.0,
                     help="Max robot->plane range for reproj-spill checks (m).")
     ap.add_argument("--track-absorb-coplanar-tol-m", dest="track_absorb_coplanar_tol_m", type=float,
@@ -15722,6 +17299,18 @@ def parse_args() -> argparse.Namespace:
                     help="HORIZONTAL bar DIRECTION gate: the bar's 3D line extended must pass within "
                          "this many pixels (angular, at that range) of BOTH the mask's left and right "
                          "corner rays. Rejects radial/depth-direction PCA fits. 0 = off.")
+    ap.add_argument("--seed-band-symmetric", action="store_true", default=False,
+                    help="Seed band straddles the mask BOUNDARY (expand outward AND inward by the "
+                         "same amount) instead of outward-only: captures frame/rail returns that "
+                         "project just INSIDE the mask (over-covering masks, rail caps).")
+    ap.add_argument("--clench-small-fallback", action="store_true", default=False,
+                    help="When a BIG mask fails to place a plane, retry with the LARGEST K small "
+                         "masks it owns (full machinery: rays, re-owned seeds, pillars, all gates). "
+                         "Rescues composite masks whose merged geometry confuses the support quad.")
+    ap.add_argument("--small-fallback-topk", type=int, default=2,
+                    help="Small-mask fallback: try at most this many (largest-area) owned smalls per failed big.")
+    ap.add_argument("--small-fallback-min-area-px", type=int, default=1500,
+                    help="Small-mask fallback: skip smalls below this full-res pixel area.")
     ap.add_argument("--pinhole-cfg", default=None, metavar="JSON",
                     help="Path to a camera_config.json (monoGlassSaver format). When given, ALL "
                          "pixel<->ray math switches from equirectangular to the pinhole model, and "
@@ -15899,7 +17488,8 @@ def main() -> None:
         print("[WARN] --align was passed, but pinhole alignment is disabled in this 360 script.")
 
     pairs = find_pairs(args.habitat_dir, args.max_samples, int(getattr(args, "frame_stride", 1)),
-                       int(getattr(args, "start_frame", 0)))
+                       int(getattr(args, "start_frame", 0)),
+                       str(getattr(args, "skip_frame_ranges", "")))
     if not pairs:
         raise RuntimeError(f"No cloud_XXXXXX.ply + RGB pairs found in {args.habitat_dir}")
 
@@ -16130,6 +17720,27 @@ def main() -> None:
             print(f"[SAVE] Par-check fails → {fpath}  (fails={fail}/{T}, tilt={Ti})")
         except Exception as e:
             print(f"[par_check_fails] summary skipped: {e}")
+
+    # FINAL accumulated GLOBAL map (ONE image for the whole run): the entire seed-vs-floor tug
+    # grid swept over the run (GREEN floor / PURPLE seed, local-tug colors), the full robot path
+    # (gray, white dot at the end), and every surviving global plane, with legend.
+    try:
+        if _PLANE_TRACKER is not None:
+            _snap = {"cell_m": _PLANE_TRACKER.map_cell_m, "obst": set(_PLANE_TRACKER.obst_cells),
+                     "tug_floor": dict(_PLANE_TRACKER.tug_floor),
+                     "tug_seed": dict(_PLANE_TRACKER.tug_seed),
+                     "seed_weight": _PLANE_TRACKER.seed_floor_weight,
+                     "gi": _PLANE_TRACKER.gi, "gj": _PLANE_TRACKER.gj,
+                     "path": list(_PLANE_TRACKER.path)}
+            _gtk = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
+                     (int(tp.color[0]), int(tp.color[1]), int(tp.color[2])),
+                     bool(tp.fixed), int(tp.mask)) for tp in _PLANE_TRACKER.planes]
+            _fp = os.path.join(args.out_dir, "global_map_FINAL.png")
+            cv2.imwrite(_fp, _render_global_floor_map(_snap, _gtk))
+            print(f"[SAVE] FINAL global seed/floor/plane map -> {_fp}  "
+                  f"(planes={len(_gtk)}, path={len(_PLANE_TRACKER.path)} poses)")
+    except Exception as e:
+        print(f"[global_map_final] skipped: {e}")
 
     print("[DONE]")
 

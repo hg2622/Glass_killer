@@ -25,6 +25,10 @@ Controls:
   Z                   remove the LAST picked point
   W                   delete the LAST saved plane
   R                   restore the most recently deleted plane (undo delete)
+  E                   cycle the RECORDED-RUN overlay (canonical_run_*/planes_run.json):
+                      off -> ALIVE planes (azure) -> +EVICTED (red). Shows a recall/
+                      precision/F1 score of the alive planes vs the saved GT. The run is
+                      rigidly anchored to this scene via trajectory ICP.
   Left / Right arrow  previous / next frame (stride, default 5)
   Q                   quit
 
@@ -208,8 +212,13 @@ class PlaneRect:
 class App:
     MAT_PT = None
 
-    def __init__(self, root: Path, stride: int, voxel: float, start_plane: int = -1):
+    def __init__(self, root: Path, stride: int, voxel: float, start_plane: int = -1,
+                 run: str = ""):
         self.root = root
+        self._run_arg = run            # explicit canonical_run dir / planes_run.json (else auto)
+        self._run = None               # loaded run ledger (E key overlay)
+        self._run_loaded = False
+        self._run_mode = 0             # 0 off | 1 alive | 2 alive+evicted
         self.gts_dir = root / "gts"
         self.gts_dir.mkdir(exist_ok=True)
         self.frames = discover_frames(root)
@@ -286,6 +295,12 @@ class App:
         self.mat_mesh_dyn_open.base_color = [0.9, 0.2, 0.9, 0.6]  # magenta, solid = armed
         self.mat_sel = rendering.MaterialRecord()
         self.mat_sel.shader = "defaultUnlit"
+        self.mat_run = rendering.MaterialRecord()               # recorded-run ALIVE planes
+        self.mat_run.shader = "defaultLitTransparency"
+        self.mat_run.base_color = [0.25, 0.6, 1.0, 0.45]
+        self.mat_run_ev = rendering.MaterialRecord()            # recorded-run EVICTED planes
+        self.mat_run_ev.shader = "defaultLitTransparency"
+        self.mat_run_ev.base_color = [1.0, 0.25, 0.2, 0.30]
 
         self._load_frame(reset_camera=True)
         self._redraw_saved()
@@ -331,7 +346,7 @@ class App:
             f"picks={len(self.sel)}  saved_gt={len(self.saved)}{p}{dyn}{msg}\n"
             "Ctrl+click pick | F fit | J/L rot | I/K push | U/O width | T/G top | B/V bottom | "
             "S save | C clear | Z undo pick | W del last plane | R undelete | Shift+click+X delete GT | "
-            "D dynamic start/end | arrows 3D+img | , . img only | "
+            "D dynamic start/end | E run overlay+score | arrows 3D+img | , . img only | "
             "M mark bad | Q quit")
         self.window.set_needs_layout()
 
@@ -469,6 +484,125 @@ class App:
                 self.widget.scene.add_geometry(f"gt{i}", pr.mesh([0.15, 0.8, 0.9]), self.mat_mesh_dyn)
             else:
                 self.widget.scene.add_geometry(f"gt{i}", pr.mesh([0.3, 0.9, 0.4]), self.mat_mesh)
+
+    # ── recorded-run overlay (E key) ──
+    @staticmethod
+    def _quad_mesh(cs, color):
+        m = o3d.geometry.TriangleMesh()
+        m.vertices = o3d.utility.Vector3dVector(np.asarray(cs, np.float64))
+        m.triangles = o3d.utility.Vector3iVector([[0, 1, 2], [0, 2, 3], [2, 1, 0], [3, 2, 0]])
+        m.paint_uniform_color(color)
+        m.compute_vertex_normals()
+        return m
+
+    def _load_run(self):
+        """Load the live run's plane ledger (canonical_run_*/planes_run.json: ever + evicted)
+        and rigidly anchor it to THIS scene's world via trajectory ICP (same bag -> same
+        physical path; only the SLAM anchor differs, usually by centimeters)."""
+        if self._run_loaded:
+            return self._run is not None
+        self._run_loaded = True
+        if self._run_arg:
+            jf = Path(self._run_arg)
+            if jf.is_dir():
+                jf = jf / "planes_run.json"
+        else:
+            cand = sorted(self.root.glob("canonical_run_*/planes_run.json"),
+                          key=lambda p: p.stat().st_mtime)
+            jf = cand[-1] if cand else None
+        if jf is None or not jf.exists():
+            print(f"[run] no canonical_run_*/planes_run.json under {self.root}")
+            return False
+        j = json.loads(jf.read_text())
+        ever, evicted = j.get("ever", []), j.get("evicted", [])
+        ev_pids = {int(e["pid"]) for e in evicted}
+        # rigid run->scene anchor from the trajectories (partial-overlap-safe: ICP)
+        R, t, note = np.eye(3), np.zeros(3), "identity (no trajectory)"
+        tf = jf.parent / "trajectory.txt"
+        try:
+            run_tr = np.loadtxt(tf, skiprows=1)[:, 1:4]
+            scene_tr = np.asarray([f["pose"][1] for f in self.frames], np.float64)
+            src = o3d.geometry.PointCloud()
+            src.points = o3d.utility.Vector3dVector(run_tr)
+            dst = o3d.geometry.PointCloud()
+            dst.points = o3d.utility.Vector3dVector(scene_tr)
+            reg = o3d.pipelines.registration.registration_icp(
+                src, dst, 1.0, np.eye(4),
+                o3d.pipelines.registration.TransformationEstimationPointToPoint())
+            T4 = np.asarray(reg.transformation)
+            R, t = T4[:3, :3].copy(), T4[:3, 3].copy()
+            note = f"traj-ICP rmse={reg.inlier_rmse:.3f}m fit={reg.fitness:.2f}"
+        except Exception as e:
+            note = f"identity (traj align failed: {e})"
+
+        def _quad(e):
+            a, b = np.asarray(e["p0"], np.float64), np.asarray(e["p1"], np.float64)
+            v0, v1 = float(e["v0"]), float(e["v1"])
+            q = np.array([[a[0], a[1], v1], [b[0], b[1], v1],
+                          [b[0], b[1], v0], [a[0], a[1], v0]])   # TL,TR,BR,BL like GT recs
+            return q @ R.T + t
+
+        self._run = {"src": jf.parent.name,
+                     "alive": [dict(e, quad=_quad(e)) for e in ever
+                               if int(e["pid"]) not in ev_pids],
+                     "evicted": [dict(e, quad=_quad(e)) for e in evicted],
+                     "note": note}
+        print(f"[run] {jf.parent.name}: {len(self._run['alive'])} alive + "
+              f"{len(self._run['evicted'])} evicted planes  ({note})")
+        return True
+
+    def _redraw_run(self):
+        for pre in ("run", "runev"):
+            i = 0
+            while self.widget.scene.has_geometry(f"{pre}{i}"):
+                self.widget.scene.remove_geometry(f"{pre}{i}")
+                i += 1
+        if self._run is None or self._run_mode == 0:
+            return
+        for i, e in enumerate(self._run["alive"]):
+            self.widget.scene.add_geometry(f"run{i}",
+                                           self._quad_mesh(e["quad"], [0.25, 0.6, 1.0]),
+                                           self.mat_run)
+        if self._run_mode == 2:
+            for i, e in enumerate(self._run["evicted"]):
+                self.widget.scene.add_geometry(f"runev{i}",
+                                               self._quad_mesh(e["quad"], [1.0, 0.25, 0.2]),
+                                               self.mat_run_ev)
+
+    def _score_run(self):
+        """Quick GT-vs-run score on the ALIVE planes: a GT plane counts DETECTED when >=50%
+        of its span lies within 0.5 m / 20 deg of some alive plane; an alive plane counts
+        CORRECT when >=50% of its span lies near some GT (dynamic windows ignored)."""
+        if not self.saved:
+            return "score: no GT saved yet"
+        TOL, ATOL = 0.5, np.radians(20.0)
+
+        def segs(quads):
+            return [(np.asarray(q, np.float64)[0, :2], np.asarray(q, np.float64)[1, :2])
+                    for q in quads]
+
+        def cover(seg_list, a, b):
+            P = a[None] + (b - a)[None] * np.linspace(0, 1, 21)[:, None]
+            th = np.arctan2(*(b - a)[::-1])
+            best = np.full(len(P), np.inf)
+            for c, d in seg_list:
+                dy = np.arctan2(*(d - c)[::-1]) - th
+                if abs((dy + np.pi / 2) % np.pi - np.pi / 2) > ATOL:   # undirected yaw diff
+                    continue
+                ab = d - c
+                tt = np.clip(((P - c) @ ab) / max(float(ab @ ab), 1e-9), 0.0, 1.0)
+                best = np.minimum(best, np.linalg.norm(P - (c + tt[:, None] * ab), axis=1))
+            return float((best <= TOL).mean())
+
+        alive = segs([e["quad"] for e in self._run["alive"]])
+        gts = segs([r["corners_world"] for r in self.saved])
+        det = sum(cover(alive, a, b) >= 0.5 for a, b in gts)
+        cor = sum(cover(gts, a, b) >= 0.5 for a, b in alive)
+        rec = det / max(1, len(gts))
+        prec = cor / max(1, len(alive))
+        f1 = 2 * prec * rec / max(1e-9, prec + rec)
+        return (f"score: recall {det}/{len(gts)}={rec:.2f}  "
+                f"precision {cor}/{len(alive)}={prec:.2f}  F1={f1:.2f}  (0.5m/20deg)")
 
     # ── persistence ──
     def _save_current(self):
@@ -738,6 +872,22 @@ class App:
             self._undo_last_pick()
         elif k == gui.KeyName.W:
             self._delete_last_plane()
+        elif k == gui.KeyName.E:          # recorded-run overlay: off -> alive -> +evicted
+            if self._load_run():
+                self._run_mode = (self._run_mode + 1) % 3
+                if self._run_mode == 0:
+                    self._msg = "run overlay OFF"
+                else:
+                    tag = (f"[{self._run['src']}] ALIVE({len(self._run['alive'])})"
+                           if self._run_mode == 1 else
+                           f"[{self._run['src']}] ALIVE({len(self._run['alive'])})"
+                           f"+EVICTED({len(self._run['evicted'])} red)")
+                    self._msg = f"{tag}  {self._score_run()}  [{self._run['note']}]"
+                    print(self._msg)
+            else:
+                self._msg = "no recorded run found (canonical_run_*/planes_run.json)"
+            self._redraw_run()
+            self._set_status()
         elif k == gui.KeyName.R:
             self._restore_deleted()
         elif k == gui.KeyName.COMMA:      # image pair only, back (stride 1 for fine audit)
@@ -798,9 +948,13 @@ def main():
     ap.add_argument("--start-plane", type=int, default=-1,
                     help="Saved plane id to open on: jumps to its annotation frame, pre-selects "
                          "it (orange) and aims the camera at it.")
+    ap.add_argument("--run", default="",
+                    help="Recorded-run dir (canonical_run_*) or its planes_run.json for the E "
+                         "overlay. Default: newest canonical_run_*/planes_run.json under --root.")
     args = ap.parse_args()
 
-    app = App(Path(args.root), args.stride, args.voxel, start_plane=args.start_plane)
+    app = App(Path(args.root), args.stride, args.voxel, start_plane=args.start_plane,
+              run=args.run)
     print(f"{len(app.frames)} frames. GTs -> {app.gts_dir}/")
     gui.Application.instance.run()
 

@@ -1,10 +1,11 @@
 <launch>
 
+  <arg name="maxRange" default="10.0" /> <!--provider cloud crop (m); launcher sets =RANGE_M for long-range runs/-->
   <node pkg="glass_killer_provider" exec="glassKillerNode" name="Glass_killer_node" output="screen">
     <param name="minRange" value="0.5" />
-    <param name="maxRange" value="10.0" />
+    <param name="maxRange" value="$(var maxRange)" />
     <param name="angAdjustment" value="0.01" />
-    <param name="voxelSize" value="0.02" />
+    <param name="voxelSize" value="0.05" /> <!--0.02 blew up CPU stages ~6x on outdoor stacks (school_zone 2.2s/frame)/-->
     <param name="stackTimeWindow" value="5.0" /> <!--seconds of registered scans to keep in the sliding stack/-->
     <param name="imageSkipYaw" value="10.0" />
     <param name="imageSkipNum" value="2" />

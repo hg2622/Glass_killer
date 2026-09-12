@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import sys
+import json
 import time
 import queue
 import threading
@@ -49,7 +50,7 @@ from PIL import Image as PILImage
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from sensor_msgs.msg import Image, PointCloud2, PointField
 from std_msgs.msg import Header
 from geometry_msgs.msg import TransformStamped, PoseStamped
@@ -62,6 +63,24 @@ _R_STATIC = np.array([[0.0, 1.0, 0.0],
                       [-1.0, 0.0, 0.0],
                       [0.0, 0.0, 1.0]], dtype=np.float64)   # Rz(-90 deg)
 _T_STATIC = np.array([-0.12, -0.075, 0.255], dtype=np.float64)  # camX, camY, camZ
+
+
+def _R_to_quat(R: np.ndarray):
+    """Rotation matrix -> (qx, qy, qz, qw), Shepperd's method (numerically safe)."""
+    R = np.asarray(R, np.float64)
+    t = float(np.trace(R))
+    if t > 0:
+        s = np.sqrt(t + 1.0) * 2.0
+        return ((R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s,
+                (R[1, 0] - R[0, 1]) / s, 0.25 * s)
+    i = int(np.argmax([R[0, 0], R[1, 1], R[2, 2]]))
+    j, k = (i + 1) % 3, (i + 2) % 3
+    s = np.sqrt(max(R[i, i] - R[j, j] - R[k, k] + 1.0, 1e-12)) * 2.0
+    q = [0.0, 0.0, 0.0, (R[k, j] - R[j, k]) / s]
+    q[i] = 0.25 * s
+    q[j] = (R[j, i] + R[i, j]) / s
+    q[k] = (R[k, i] + R[i, k]) / s
+    return (q[0], q[1], q[2], q[3])
 
 
 def _quat_to_R(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -124,9 +143,21 @@ def build_args(node: "GlassKillerNode") -> SimpleNamespace:
     # just keeps the best-coverage candidate. Batch default is 0.20.
     argv += ["--clench-min-coverage-frac", str(float(g("min_cov", 0.20)))]
     argv += ["--grounding-cell-size", str(g("grounding_cell_size", 10))]
+    # Plane-fit depth search ceiling (batch default 15). Must cover PLACE_DIST_MAX: a 20m
+    # range run needs -p opt_depth_max_m:=20 or far planes can't fit at all.
+    argv += ["--opt-depth-max-m", str(float(g("opt_depth_max_m", 15.0)))]
+    # projection range crop: points beyond this are dropped. Keep >= provider maxRange for
+    # long-range (RANGE_M) runs, else far cloud points never reach the node.
+    argv += ["--depth-max", str(float(g("depth_max", 20.0)))]
+    # 360-style support quad for pinhole corners (solid edge orients, mask sizes). Batch default
+    # is ON; pass the explicit on/off flag so -p quad_support:=false can actually disable it.
+    argv += ["--pinhole-quad-support" if bool(g("quad_support", True)) else "--no-pinhole-quad-support"]
+    # Widen solved quads over mask parts dropped by largest-component cleaning (default OFF: knob).
+    if bool(g("extend_full_mask", False)):
+        argv += ["--extend-full-mask", "--extend-mask-gap-px", str(int(g("extend_mask_gap_px", 40)))]
     # Speed knobs (live-tunable): horizontal-bar candidates per mask (0 = OFF, drops the ~2D-RANSAC
     # bar cost) and the number of random pillar pairs tried per mask.
-    argv += ["--clench-h-max-pillars", str(int(g("clench_h_max_pillars", 2)))]
+    argv += ["--clench-h-max-pillars", str(int(g("clench_h_max_pillars", 8)))]
     argv += ["--clench-random-tries", str(int(g("clench_random_tries", 15)))]
     # Gates: occlusion check OFF by default (matches the batch --no-occ-check runs). Parallelogram
     # check now OFF by default too (evaluating placement without it). Re-enable with par_check:=true.
@@ -154,6 +185,21 @@ def build_args(node: "GlassKillerNode") -> SimpleNamespace:
     if bool(g("par_360_angle", False)):
         argv.append("--par-360-angle")
         argv += ["--pinhole-par-tau-m", str(float(g("par_360_tau_m", 0.5)))]
+    # Angle-gate disarm threshold (support-edge px span under which d3 is deemed ill-conditioned
+    # -> dv/dh fallback). 0 = never disarm: a trusted support line ALWAYS judges via the angle
+    # test (the mask sizes the quad; dv/dh only gates untrusted masks with no support line).
+    argv += ["--pinhole-dir-trust-min-span-px", str(float(g("par_min_span_px", 140.0)))]
+    # CONDITIONING floor for the trusted support-edge direction (both camera models): rules out
+    # the camera-height/short-span degeneracy where a straight line carries no yaw information.
+    argv += ["--dir-trust-min-cond", str(float(g("dir_trust_min_cond", 0.02)))]
+    # SYMMETRIC seed band (in+out around the mask boundary) -- captures frame/rail returns
+    # projecting just inside the mask. Launcher knob SEED_BAND_SYM.
+    if bool(g("seed_band_symmetric", False)):
+        argv.append("--seed-band-symmetric")
+    # SMALL-MASK FALLBACK: a failed big mask retries with its largest owned smalls.
+    # Launcher knob SMALL_FALLBACK.
+    if bool(g("small_fallback", False)):
+        argv.append("--clench-small-fallback")
     # HORIZONTAL-BAR recovery: the edge-span restriction + tight corner-ray direction gate were
     # discarding silhouette-supported horizontal bars. h_edge_curve=false uses ALL edge columns;
     # h_ray_hit_tol_px loosens the direction gate (14 default was too tight for wide/oblique walls).
@@ -218,7 +264,9 @@ def _parse_cloud_xyzi(msg: PointCloud2):
 
 
 def _make_xyzrgb_cloud(header: Header, xyz: np.ndarray, rgb_u8: np.ndarray) -> PointCloud2:
-    """Pack xyz + rgb (uint8 Nx3, RGB order) into a PointCloud2 with an 'rgb' float field."""
+    """Pack xyz + rgb (uint8 Nx3, RGB order) into a PointCloud2 with an 'rgb' float field.
+    viz_uniform_rgb recolors EVERY xyzrgb topic uniformly (video mode); "" restores colors."""
+    rgb_u8 = _viz_recolor(rgb_u8)
     n = int(xyz.shape[0])
     msg = PointCloud2()
     msg.header = header
@@ -282,12 +330,61 @@ def _make_xyzi_cloud(header: Header, xyz: np.ndarray, intensity: float) -> Point
     return msg
 
 
+# VIDEO/RViz uniform recolor for every glass topic (planes AND obstacles): "r,g,b" from the
+# viz_uniform_rgb param; None -> original per-plane colors. Display-only -- planner semantics
+# (intensity=200) untouched.
+_VIZ_RGB = None
+
+
+def _viz_recolor(rgb_u8: np.ndarray) -> np.ndarray:
+    if _VIZ_RGB is None or rgb_u8.shape[0] == 0:
+        return rgb_u8
+    return np.broadcast_to(np.asarray(_VIZ_RGB, np.uint8), rgb_u8.shape)
+
+
+def _make_xyzi_rgb_cloud(header: Header, xyz: np.ndarray, intensity: float) -> PointCloud2:
+    """PointXYZI + an EXTRA display-only rgb field (planner matches fields by name; rviz can
+    render RGB8). Used for /added_obstacles when viz_uniform_rgb is set."""
+    n = int(xyz.shape[0])
+    msg = PointCloud2()
+    msg.header = header
+    msg.height = 1
+    msg.width = n
+    msg.is_bigendian = False
+    msg.is_dense = True
+    msg.fields = [
+        PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+        PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+        PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        PointField(name="intensity", offset=12, datatype=PointField.FLOAT32, count=1),
+        PointField(name="rgb", offset=16, datatype=PointField.FLOAT32, count=1),
+    ]
+    msg.point_step = 20
+    msg.row_step = msg.point_step * n
+    if n == 0:
+        msg.data = b""
+        return msg
+    r, g, b = (_VIZ_RGB if _VIZ_RGB is not None else (120, 190, 255))
+    rgbf = np.frombuffer(np.uint32((int(r) << 16) | (int(g) << 8) | int(b)).tobytes(), np.float32)[0]
+    buf = np.zeros((n, 5), dtype=np.float32)
+    buf[:, :3] = xyz
+    buf[:, 3] = float(intensity)
+    buf[:, 4] = rgbf
+    msg.data = buf.tobytes()
+    return msg
+
+
 class GlassKillerNode(Node):
     def __init__(self):
         super().__init__("glass_killer_plane_node")
 
         self.args = build_args(self)
         self.device = torch.device(self.args.device if torch.cuda.is_available() else "cpu")
+        # uniform LIGHT-BLUE recolor of every glass topic (planes + obstacles) for videos;
+        # viz_uniform_rgb:="" restores the per-plane debug colors
+        global _VIZ_RGB
+        _v = str(self.declare_parameter("viz_uniform_rgb", "120,190,255").value).strip()
+        _VIZ_RGB = tuple(int(x) for x in _v.split(",")) if _v else None
 
         self._build_models()
 
@@ -295,6 +392,8 @@ class GlassKillerNode(Node):
         self._lock = threading.Lock()
         self._latest_cloud = None
         self._latest_image = None
+        self._img_buf = deque(maxlen=12)     # (stamp_sec, Image) -> match the image to the CLOUD stamp
+        self._img_match_gap = 0.0
         self._latest_last_scan = None   # newest SINGLE scan (from /glass_killer/last_scan) for DA2 align
         self._pinhole_remap = None      # cached equirect->pinhole cv2.remap maps (built once)
         self._busy = False
@@ -340,6 +439,15 @@ class GlassKillerNode(Node):
         self._pose_buf = deque(maxlen=200)             # (stamp_sec, R_body, T)
         self.sub_pose = self.create_subscription(
             PoseStamped, "/habitat/state_estimation", self._on_pose, sensor_qos)
+        # SCAN-LOCKED poses: /state_estimation_at_scan is stamped exactly at each registered
+        # scan, so capture-time matching finds a 0ms-offset pose even when odometry callbacks
+        # starve during inference (a 0.3s-stale pose at turning rate = a slanted plane).
+        try:
+            from nav_msgs.msg import Odometry as _Odom
+            self.sub_pose_at_scan = self.create_subscription(
+                _Odom, "/state_estimation_at_scan", self._on_odom_at_scan, sensor_qos)
+        except Exception:
+            pass
         self.publish_frame = self.declare_parameter("publish_frame", "map").value
         # Debug mask-overlay images (big + small masks). OFF by default: rendering findContours +
         # alpha-blend per mask on the full pano and publishing it costs ~150-300ms/frame. Set
@@ -574,6 +682,30 @@ class GlassKillerNode(Node):
         # Pull the emitted OBSTACLE cloud in from each plane END by this much so glass doesn't bleed
         # into an adjacent doorway/opening once the local planner inflates it by the robot clearance.
         self.obstacle_end_inset_m = float(self.declare_parameter("obstacle_end_inset_m", 0.25).value)
+        # planner feeds only: extend each wall's BOTTOM down by this much (capped at v0).
+        # The tracked vertical range is the OBSERVED one -- when a railing/desk occludes the
+        # pane's lower part, the injected wall hovers and a drone-band path dives under it.
+        self.obstacle_extend_bottom_m = float(
+            self.declare_parameter("obstacle_extend_bottom_m", 0.8).value)
+        # scan-channel walls are voxel-deduped to this pitch before publishing: the union +
+        # bottom extension at the visual 0.05m grid is 100k+ points at 5 Hz, enough DDS/ingest
+        # load to lag the stack and starve SLAM (pose jumps). Planning grids are >=0.15m.
+        self.obstacle_scan_voxel_m = float(
+            self.declare_parameter("obstacle_scan_voxel_m", 0.15).value)
+        # obstacle wall patches are generated at THIS pitch (planner feeds only; the 0.05m
+        # global_plane_grid_m stays for rviz visuals). 0.05m obstacle patches were the bulk
+        # of the global_map phase cost: pitch^2 scaling, both channels, every frame.
+        self.obstacle_grid_m = float(self.declare_parameter("obstacle_grid_m", 0.15).value)
+        # EVICTION MIRROR (feed-level): when a plane vanishes from the CURRENT tracker, its
+        # segment suppresses overlapping FINAL-tracker wall points from the obstacle feeds for
+        # this window. Real glass re-detects immediately (current walls publish via the union),
+        # so suppression only starves feeds where detection actually stopped -- removed glass
+        # stops blocking within ~a frame instead of waiting out final-map persistence.
+        self.evict_suppress_s = float(self.declare_parameter("evict_suppress_s", 30.0).value)
+        self.evict_suppress_lat_m = float(
+            self.declare_parameter("evict_suppress_lat_m", 0.4).value)
+        self._evict_suppress = []
+        self._prev_cur_pids = {}
         self.pub_global_planes = self.create_publisher(PointCloud2, "/glass_killer/global_planes", 2)
         # OBSTACLE injection mode:
         #  "scan"  (default) -> publish glass wall points onto /registered_scan so the driver's
@@ -590,14 +722,141 @@ class GlassKillerNode(Node):
         # them fresh between (slower) inferences. 0 -> only publish on each inference.
         self.obstacle_scan_hz = float(self.declare_parameter("obstacle_scan_hz", 5.0).value)
         self.publish_added_obstacles = bool(self.declare_parameter("publish_added_obstacles", True).value)
+        # PLANNER FEED SOURCE: true (default) = /added_obstacles comes from the FINAL/overview
+        # tracker (far walls persist: spill-evicts only within final_spill_dist) -- eviction
+        # churn on the CURRENT map opened a 6m through-glass breach for the planner (gates_5th,
+        # t=360s). false = the old current-map feed.
+        self.obstacle_from_final = bool(self.declare_parameter("obstacle_from_final", True).value)
         self.pub_added_obstacles = self.create_publisher(PointCloud2, "/added_obstacles", 2)
         self.pub_scan_obstacles = self.create_publisher(PointCloud2, self.obstacle_scan_topic, 5)
         self._latest_wall_xyz = np.empty((0, 3), np.float32)   # world-frame glass points for scan republish
+        self._pose_recv_mono = None
         if self.obstacle_scan_hz > 0.0:
-            self.create_timer(1.0 / self.obstacle_scan_hz, self._republish_scan_obstacles)
+            # DEDICATED THREAD, not an executor timer: SAM3 inference blocks the executor for the
+            # whole frame (~1-2s), starving a timer past terrain-analysis's 2s decay -> the glass
+            # stripe flashes. A thread keeps the republish cadence through inference.
+            import threading as _th
+            _t = _th.Thread(target=self._scan_obstacle_pump, daemon=True)
+            _t.start()
         # RViz copy of the obstacle walls (same dense points as /added_obstacles, dimmed track color)
         # so the original colored-plane visual and the injected wall can be compared side by side.
         self.pub_obstacle_walls = self.create_publisher(PointCloud2, "/glass_killer/obstacle_walls", 2)
+        # GT PLANES overlay (debug): densely sampled annotated GT rectangles, published on a
+        # slow timer in the map frame -- WHITE points, so live coverage gaps are visible in rviz.
+        self._gt_cloud_msg = None
+        _gt_json = str(self.declare_parameter("gt_planes_json", "").value)
+        if _gt_json and os.path.isfile(_gt_json):
+            try:
+                _gt = json.load(open(_gt_json)).get("planes", [])
+                _pts = []
+                for _rec in _gt:
+                    _c = [np.asarray(x, np.float64) for x in _rec["corners_world"]]
+                    tl, tr, br, bl = _c[0], _c[1], _c[2], _c[3]
+                    nu = max(2, int(np.linalg.norm(tr - tl) / 0.12))
+                    nv = max(2, int(np.linalg.norm(bl - tl) / 0.12))
+                    uu = np.linspace(0, 1, nu)[:, None, None]
+                    vv = np.linspace(0, 1, nv)[None, :, None]
+                    _g = (tl * (1 - uu) + tr * uu) * (1 - vv) + (bl * (1 - uu) + br * uu) * vv
+                    _pts.append(_g.reshape(-1, 3))
+                if _pts:
+                    _P = np.concatenate(_pts).astype(np.float32)
+                    self._gt_xyz = _P                          # raw (recorded-frame) GT points
+                    self._gt_rgb = np.full((len(_P), 3), 255, np.uint8)
+                    self._gt_align_T = np.eye(4, dtype=np.float64)   # recorded->live-map correction
+                    # ICP alignment is OPT-IN: the recorded and live SLAM frames agree to ~3cm on
+                    # the same bag, while the ICP z-init (median glass-z vs median obstacle-z) can
+                    # drag correctly-annotated GT onto the wrong structure. Raw GT by default.
+                    self._gt_aligned = not bool(self.declare_parameter("gt_align_icp", False).value)
+                    self._live_world_buf = []                 # accumulated live obstacle cloud for ICP
+                    # SCENE-CLOUD anchor: a reference map (e.g. canonical_run_pinhole/scene_cloud.ply,
+                    # the SAME frame gt_planes_canonical.json lives in). When set, alignment is
+                    # structure-to-structure ICP (ref cloud -> live map) and GT rides the transform.
+                    self._gt_ref_xyz = None
+                    _ref = str(self.declare_parameter("gt_ref_cloud", "").value)
+                    if _ref and os.path.isfile(_ref):
+                        try:
+                            import open3d as _o3
+                            self._gt_ref_xyz = np.asarray(
+                                _o3.io.read_point_cloud(_ref).points, np.float64)
+                            self.get_logger().info(f"[gt-align] reference scene cloud loaded: "
+                                                   f"{len(self._gt_ref_xyz)} pts ({_ref})")
+                        except Exception as e:
+                            self.get_logger().warn(f"[gt-align] ref cloud load failed: {e}")
+                    _hdr = Header(); _hdr.frame_id = "map"
+                    self._gt_cloud_msg = _make_xyzrgb_cloud(_hdr, _P, self._gt_rgb)
+                    # TRANSIENT_LOCAL (latched): rviz receives the GT overlay the moment it
+                    # subscribes, without waiting for the next timer tick.
+                    _gt_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                         history=HistoryPolicy.KEEP_LAST,
+                                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+                    self.pub_gt_planes = self.create_publisher(PointCloud2, "/glass_killer/gt_planes", _gt_qos)
+                    self._pub_gt_planes()                 # publish IMMEDIATELY at startup
+                    self.create_timer(2.0, self._pub_gt_planes)
+                    self.get_logger().info(f"GT planes overlay: {len(_gt)} rects, {len(_P)} pts -> /glass_killer/gt_planes")
+            except Exception as e:
+                self.get_logger().warn(f"GT planes overlay failed to load ({_gt_json}): {e}")
+        # ---- CANONICAL RUN: one recorded reference run per scene owns the scene position ----
+        # record_run:=true -> while running, dump into canonical_dir:
+        #   trajectory.txt   (t x y z of every processed frame -- the scene's POSITION ANCHOR)
+        #   scene_cloud.ply  (world obstacle cloud, voxel-0.10 downsampled)
+        #   planes_run.json  (EVER-solved planes + EVICTED planes with reasons)
+        # GT is then annotated against THIS run. Every later run rigid-aligns its live
+        # trajectory onto trajectory.txt (same physical path = same curve, only the SLAM
+        # anchor differs) and draws the GT overlay through that transform -- deterministic,
+        # no cloud ICP.
+        self._canon_dir = str(self.declare_parameter("canonical_dir", "").value)
+        self._record_run = bool(self.declare_parameter("record_run", False).value)
+        self._rec_poses = []            # (t, x, y, z) of every processed frame (also the live traj)
+        self._rec_cloud = []            # world-frame cloud chunks, voxel-deduped on save
+        self._rec_ever = {}             # pid -> latest plane geometry
+        self._rec_evicted = []          # planes that left the tracker (+reason, frame)
+        self._rec_frame = 0
+        self._canon_traj = None         # canonical trajectory (N,3) when anchoring a later run
+        self._gt_traj_T = None          # solved live->canonical rigid transform
+        self._input_q_canon = None
+        self._canon_placed_now = False
+        if self._canon_dir:
+            if self._record_run:
+                os.makedirs(self._canon_dir, exist_ok=True)
+                # placed-input recorder (OPT-IN): the EXACT algorithm input (cloud/rgb/depth/pose)
+                # of every frame where a plane was placed -> canonical_run/placed_input. With many
+                # placements this approaches per-frame recording (PLY+PNG each time), so the
+                # DEFAULT canonical record is just the light artifacts: trajectory.txt +
+                # scene_cloud.ply + planes_run.json (ever+evicted) -- annotation/eval needs no more.
+                if bool(self.declare_parameter("record_placed_input", False).value):
+                    os.makedirs(os.path.join(self._canon_dir, "placed_input"), exist_ok=True)
+                    self._input_q_canon = queue.Queue(maxsize=8)
+                    threading.Thread(target=self._input_saver_worker,
+                                     args=(self._input_q_canon,), daemon=True).start()
+                self.get_logger().info(f"[canon] RECORDING canonical run -> {self._canon_dir} "
+                                       f"({'+ placed-frame algorithm inputs' if self._input_q_canon is not None else 'light: trajectory + scene cloud + plane ledger'})")
+            else:
+                # ANCHOR trajectory: GT is annotated on the SCENE FRAMES (the annotator displays
+                # frame clouds), so the anchor must be the frames' own pose trajectory -- NOT the
+                # canonical run's (a different session, offset by its own SLAM anchor). Fall back
+                # to canonical trajectory.txt only when no frame poses exist.
+                _anchor, _src = None, ""
+                _scene = os.path.dirname(os.path.dirname(_gt_json)) if _gt_json else ""
+                try:
+                    import glob as _glob
+                    _pfs = sorted(_glob.glob(os.path.join(_scene, "pose_*.txt")))
+                    if len(_pfs) >= 10:
+                        _anchor = np.asarray([[float(x) for x in open(p).read().split()[:3]]
+                                              for p in _pfs], np.float64)
+                        _src = f"frame poses ({len(_anchor)})"
+                except Exception as e:
+                    self.get_logger().warn(f"[canon] frame-pose anchor failed: {e}")
+                if _anchor is None:
+                    _tf = os.path.join(self._canon_dir, "trajectory.txt")
+                    if os.path.isfile(_tf):
+                        try:
+                            _anchor = np.loadtxt(_tf, skiprows=1, ndmin=2)[:, 1:4].astype(np.float64)
+                            _src = f"canonical trajectory ({len(_anchor)})"
+                        except Exception as e:
+                            self.get_logger().warn(f"[canon] trajectory load failed: {e}")
+                if _anchor is not None:
+                    self._canon_traj = _anchor
+                    self.get_logger().info(f"[canon] GT anchor = {_src} -- overlay will align to it")
         self._td_lock = threading.Lock()
         self._td_data = None
         self._td_seq = 0
@@ -619,6 +878,194 @@ class GlassKillerNode(Node):
                                    f"(replay: python glass_killer_pipeline.py --habitat-dir {self.input_save_dir} ...)")
 
         self.get_logger().info("glass_killer_plane_node ready; waiting for /glass_killer/cloud + /habitat/rgb")
+
+    def _canonical_tick(self, pose_tuple, pc_xyz, tracker_logs, pre_geo):
+        """CANONICAL-RUN bookkeeping, called once per processed frame: live trajectory buffer
+        (serves both recording and GT anchoring), downsampled world cloud + ever/evicted plane
+        ledger (record_run only), and the one-shot trajectory-anchored GT alignment."""
+        if pose_tuple is not None:
+            _T = np.asarray(pose_tuple[1], np.float64).reshape(3)
+            _q = _R_to_quat(np.asarray(pose_tuple[0], np.float64))
+            self._rec_poses.append((time.time(), float(_T[0]), float(_T[1]), float(_T[2]),
+                                    float(_q[0]), float(_q[1]), float(_q[2]), float(_q[3])))
+        self._rec_frame += 1
+        # -- later-run GT anchoring: retry every 20 frames until it locks. DISABLED when the
+        # scene-cloud ICP anchor is active (gt_ref_cloud) -- one aligner at a time.
+        if (self._canon_traj is not None and self._gt_traj_T is None
+                and getattr(self, "_gt_ref_xyz", None) is None
+                and getattr(self, "_gt_cloud_msg", None) is not None
+                and len(self._rec_poses) >= 40 and self._rec_frame % 20 == 0):
+            self._align_gt_trajectory()
+        if not self._record_run:
+            return
+        if pc_xyz is not None and len(pc_xyz) and pose_tuple is not None:
+            P = np.asarray(pc_xyz, np.float32)
+            if len(P) > 20000:
+                P = P[np.random.default_rng(self._rec_frame).choice(len(P), 20000, replace=False)]
+            self._rec_cloud.append(bsp._cam_to_world(P.astype(np.float64), pose_tuple).astype(np.float32))
+        cur = {}
+        for tp in self._plane_tracker.planes:
+            cur[int(tp.pid)] = {
+                "pid": int(tp.pid),
+                "p0": [float(v) for v in np.asarray(tp.p0).reshape(3)],
+                "p1": [float(v) for v in np.asarray(tp.p1).reshape(3)],
+                "v0": float(tp.v0) if tp.v0 is not None else 0.0,
+                "v1": float(tp.v1) if tp.v1 is not None else 2.0,
+                "color": [int(c) for c in tp.color],
+                "frame": int(self._rec_frame),
+            }
+        # frames where a NEW plane appeared get their algorithm input recorded (placed_input)
+        self._canon_placed_now = bool(set(cur) - set(pre_geo or {}))
+        # "frame" is the last-alive update; keep the FIRST-seen frame as the stable placement stamp
+        for pid, e in cur.items():
+            e["placed_frame"] = int(self._rec_ever.get(pid, {}).get("placed_frame", self._rec_frame))
+        self._rec_ever.update(cur)                       # latest geometry wins while alive
+        gone = set(pre_geo or {}) - set(cur)
+        if gone:
+            _logs = " | ".join(tracker_logs or [])
+            for pid in gone:
+                if pid in self._rec_ever and not any(e["pid"] == pid for e in self._rec_evicted):
+                    import re as _re
+                    e = dict(self._rec_ever[pid]); e["evict_frame"] = int(self._rec_frame)
+                    m = _re.search(rf"[A-Z][A-Z-]+[^|]*#{pid}\b[^|]*", _logs)
+                    e["reason"] = m.group(0).strip() if m else "evicted"
+                    self._rec_evicted.append(e)
+        if self._rec_frame % 20 == 0:
+            self._save_canonical()
+
+    def _save_canonical(self):
+        """Write/refresh the canonical-run artifacts (called every 20 frames -- crash-safe)."""
+        try:
+            d = self._canon_dir
+            if self._rec_poses:
+                np.savetxt(os.path.join(d, "trajectory.txt"),
+                           np.asarray(self._rec_poses, np.float64),
+                           fmt="%.6f", header="t x y z qx qy qz qw", comments="")
+            if self._rec_cloud:
+                P = np.concatenate(self._rec_cloud)
+                k = np.unique(np.floor(P / 0.10).astype(np.int64), axis=0)
+                P = (k.astype(np.float64) + 0.5) * 0.10          # voxel centers, 0.10m
+                self._rec_cloud = [P.astype(np.float32)]         # keep the deduped set only
+                import open3d as o3d
+                pc = o3d.geometry.PointCloud()
+                pc.points = o3d.utility.Vector3dVector(P)
+                o3d.io.write_point_cloud(os.path.join(d, "scene_cloud.ply"), pc)
+            json.dump({"ever": list(self._rec_ever.values()), "evicted": self._rec_evicted},
+                      open(os.path.join(d, "planes_run.json"), "w"), indent=1)
+        except Exception as e:
+            self.get_logger().warn(f"[canon] save failed: {e}")
+
+    def _align_gt_trajectory(self):
+        """Anchor GT to THIS run: rigid ICP of the live trajectory onto the CANONICAL run's
+        trajectory (same physical path -> same 3D curve; only the SLAM anchor differs), then
+        redraw the GT overlay (annotated in the canonical frame) through the inverse.
+        Deterministic -- no clouds, no median-Z guessing."""
+        live = np.asarray([p[1:] for p in self._rec_poses], np.float64)
+        span = float(np.linalg.norm(live.max(0) - live.min(0)))
+        if span < 4.0:                                   # need enough curve to be distinctive
+            return
+        try:
+            import open3d as o3d
+            # source = ANCHOR (frames) trajectory, target = live: every anchor pose has a true
+            # correspondence on the live curve once the robot has traversed it; live poses beyond
+            # the anchor span (e.g. camera-dead tail) then simply never enter the fit.
+            src = o3d.geometry.PointCloud(); src.points = o3d.utility.Vector3dVector(self._canon_traj)
+            tgt = o3d.geometry.PointCloud(); tgt.points = o3d.utility.Vector3dVector(live)
+            T = np.eye(4)
+            reg = None
+            for th in (2.0, 0.5, 0.15):                  # coarse -> fine
+                reg = o3d.pipelines.registration.registration_icp(
+                    src, tgt, th, T,
+                    o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+                    o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=60))
+                T = np.asarray(reg.transformation)
+            if reg is None or reg.fitness < 0.6:
+                self.get_logger().warn(f"[gt-traj] fitness {0.0 if reg is None else reg.fitness:.2f}"
+                                       f" too low with {len(live)} live poses -- will retry")
+                return
+            Tinv = T                                     # anchor(frames) -> live, applies to GT directly
+            P = (self._gt_xyz.astype(np.float64) @ Tinv[:3, :3].T) + Tinv[:3, 3]
+            _hdr = Header(); _hdr.frame_id = "map"
+            self._gt_cloud_msg = _make_xyzrgb_cloud(_hdr, P.astype(np.float32), self._gt_rgb)
+            self._gt_traj_T = T
+            self.get_logger().info(f"[gt-traj] GT anchored to canonical trajectory: "
+                                   f"fit={reg.fitness:.2f} shift=({Tinv[0,3]:+.2f},"
+                                   f"{Tinv[1,3]:+.2f},{Tinv[2,3]:+.2f})m")
+        except Exception as e:
+            self.get_logger().warn(f"[gt-traj] failed: {e}")
+
+    def _align_gt_to_live(self):
+        """ICP-register the recorded-frame GT points onto THIS session's live map, using the
+        accumulated live obstacle cloud. BOUNDED: reject a solution that translates > 3 m or
+        rotates > 20 deg (that means ICP snapped GT to the wrong wall) and keep identity."""
+        buf = getattr(self, "_live_world_buf", [])
+        n = sum(len(b) for b in buf)
+        if n < 12000:
+            return False
+        live = np.concatenate(buf).astype(np.float64)
+        _ref = getattr(self, "_gt_ref_xyz", None)
+        src_pts = _ref if _ref is not None else self._gt_xyz.astype(np.float64)
+        try:
+            import open3d as o3d
+            # STRUCTURE-to-structure when a reference scene cloud is set (the canonical run's
+            # map, same frame as the pre-aligned GT): ICP the ref map onto the live map and
+            # let GT ride the transform. Identity init: same bag => anchors agree to ~cm.
+            _g = o3d.geometry.PointCloud(); _g.points = o3d.utility.Vector3dVector(src_pts)
+            _l = o3d.geometry.PointCloud(); _l.points = o3d.utility.Vector3dVector(live)
+            _l = _l.voxel_down_sample(0.15); _g = _g.voxel_down_sample(0.15)
+            T = np.eye(4)
+            reg = None
+            for th in (2.0, 0.6, 0.2):                     # coarse -> fine
+                reg = o3d.pipelines.registration.registration_icp(
+                    _g, _l, th, T,
+                    o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+                    o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50))
+                T = np.asarray(reg.transformation)
+            trans = float(np.linalg.norm(T[:3, 3]))
+            rot = float(np.degrees(np.arccos(np.clip((np.trace(T[:3, :3]) - 1) / 2, -1, 1))))
+            if trans > 3.0 or rot > 20.0 or reg.fitness < 0.3:
+                self.get_logger().warn(f"[gt-align] rejected (trans={trans:.2f}m rot={rot:.0f}deg "
+                                       f"fit={reg.fitness:.2f}) -- raw GT for now, will retry")
+                self._live_world_buf = buf[-40:]           # keep accumulating; retry on next tick
+                return False
+            self._gt_align_T = T
+            self.get_logger().info(f"[gt-align] {'scene-cloud' if _ref is not None else 'GT-point'} "
+                                   f"ICP onto live map: trans={trans:.2f}m rot={rot:.1f}deg "
+                                   f"fit={reg.fitness:.2f}")
+        except Exception as e:
+            self.get_logger().warn(f"[gt-align] failed: {e}")
+            self._gt_align_T = np.eye(4)
+        # rebuild the published cloud with the correction applied
+        P = (self._gt_xyz.astype(np.float64) @ self._gt_align_T[:3, :3].T) + self._gt_align_T[:3, 3]
+        _hdr = Header(); _hdr.frame_id = "map"
+        self._gt_cloud_msg = _make_xyzrgb_cloud(_hdr, P.astype(np.float32), self._gt_rgb)
+        self._gt_aligned = True
+        self._live_world_buf = []
+        return True
+
+    def _pub_gt_planes(self):
+        if self._gt_cloud_msg is None:
+            return
+        if not getattr(self, "_gt_aligned", True):
+            # ICP is ~1s of CPU: run it on a WORKER THREAD (an executor-thread ICP every 2s
+            # tick stalled cloud processing -> visibly slow seed publishing), and only retry
+            # when the live buffer actually GREW 50% since the last failed attempt (same data
+            # -> same rejection; retrying without new information just burns CPU).
+            if not getattr(self, "_gt_align_busy", False):
+                n = sum(len(b) for b in getattr(self, "_live_world_buf", []))
+                last = int(getattr(self, "_gt_align_last_n", 0))
+                if n >= 12000 and n >= int(1.5 * last):
+                    self._gt_align_busy = True
+                    self._gt_align_last_n = n
+
+                    def _bg():
+                        try:
+                            self._align_gt_to_live()
+                        finally:
+                            self._gt_align_busy = False
+                    threading.Thread(target=_bg, daemon=True).start()
+        self._gt_cloud_msg.header.stamp = self.get_clock().now().to_msg()
+        self.pub_gt_planes.publish(self._gt_cloud_msg)
 
     def _publish_static_camera_tf(self):
         a = self.args
@@ -745,6 +1192,24 @@ class GlassKillerNode(Node):
             self.get_logger().info(
                 f"DA2 pinhole align ON ({self._pinhole_cfg.out_w}x{self._pinhole_cfg.out_h}, "
                 f"min_score={self._pinhole_cfg.min_score})")
+        # GK-PINHOLE live mode: run the DETECTOR itself on a synthetic pinhole view remapped from the
+        # pano (same camera_config.json + same remap formula as the offline gen_pinhole/eval path, so
+        # live results match batch --pinhole-cfg replays exactly). Switches ALL of the batch core's
+        # pixel<->ray math to the pinhole model via set_pinhole_model().
+        self.pinhole_cfg_path = str(self.declare_parameter("pinhole_cfg", "").value)
+        self._pin_det_cfg = None
+        self._pin_det_maps = None       # cached pano->pinhole cv2.remap maps (built on first frame)
+        self._pin_det_wh = None
+        if self.pinhole_cfg_path:
+            with open(self.pinhole_cfg_path) as _f:
+                self._pin_det_cfg = json.load(_f)
+            bsp.set_pinhole_model(self._pin_det_cfg)
+            if self.use_pinhole_align:
+                self.use_pinhole_align = False
+                self.get_logger().warn("GK-PINHOLE mode: DA2 pano alignment disabled (pano-specific)")
+            self.get_logger().info(
+                f"GK-PINHOLE live mode ON ({self._pin_det_cfg['width']}x{self._pin_det_cfg['height']}, "
+                f"fx={self._pin_det_cfg['camera_internal']['fx']})")
         # Save a DA2 | BEFORE | AFTER alignment panel EACH frame that aligns (opt-in; off in running mode).
         self.save_align_panel = bool(self.declare_parameter("save_align_panel", False).value)
         self._align_panel_dir = str(self.declare_parameter(
@@ -822,6 +1287,16 @@ class GlassKillerNode(Node):
     def _on_image(self, msg: Image):
         with self._lock:
             self._latest_image = msg
+            t = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+            self._img_buf.append((t, msg))
+
+    def _on_odom_at_scan(self, msg):
+        p = msg.pose.pose.position; q = msg.pose.pose.orientation
+        stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        entry = (stamp, bsp._quat_to_R(q.x, q.y, q.z, q.w),
+                 np.array([p.x, p.y, p.z], dtype=np.float64))
+        with self._lock:
+            self._pose_buf.append(entry)
 
     def _on_pose(self, msg: PoseStamped):
         p = msg.pose.position; q = msg.pose.orientation
@@ -830,6 +1305,7 @@ class GlassKillerNode(Node):
                  np.array([p.x, p.y, p.z], dtype=np.float64))
         with self._lock:
             self._latest_pose = msg
+            self._pose_recv_mono = time.monotonic()
             self._pose_buf.append(entry)
 
     def _pose_at(self, stamp_msg):
@@ -852,7 +1328,16 @@ class GlassKillerNode(Node):
             if self._busy or self._latest_cloud is None or self._latest_image is None:
                 return
             cloud_msg = self._latest_cloud
-            image_msg = self._latest_image
+            # Match the IMAGE to the CLOUD's capture stamp (buffered), not just "latest": while the
+            # robot turns, a latest-of-each pairing puts the mask and the LiDAR stack at different
+            # yaws -> camera<->LiDAR shift (worst on pinhole's narrow FOV). Snap to the nearest stamp.
+            _ct = float(cloud_msg.header.stamp.sec) + float(cloud_msg.header.stamp.nanosec) * 1e-9
+            if self._img_buf and _ct > 0.0:
+                _bi = min(self._img_buf, key=lambda e: abs(e[0] - _ct))
+                image_msg = _bi[1]
+                self._img_match_gap = abs(_bi[0] - _ct)
+            else:
+                image_msg = self._latest_image
             last_scan_msg = self._latest_last_scan   # newest single scan (may be None early on)
             self._latest_cloud = None  # consume; only process fresh pairs
             self._busy = True
@@ -868,12 +1353,35 @@ class GlassKillerNode(Node):
                 self._t_last_frame = time.time()
 
     # ---- clench vertical-rectangle pipeline (no file I/O; publishes results) ---- #
+    def _build_pin_det_maps(self, W360: int, H360: int):
+        """cv2.remap maps for pano -> detector pinhole. EXACTLY the gen_pinhole.py / pano_to_pinhole_node
+        spherical mapping, so live GK-pinhole frames are pixel-identical to the offline/eval images."""
+        c = self._pin_det_cfg
+        ci = c["camera_internal"]
+        Wp, Hp = int(c["width"]), int(c["height"])
+        yaw = np.radians(float(c.get("pinhole_yaw_deg", 0.0)))
+        pit = np.radians(float(c.get("pinhole_pitch_deg", 0.0)))
+        u, v = np.meshgrid(np.arange(Wp, dtype=np.float64), np.arange(Hp, dtype=np.float64))
+        X = (u - float(ci["cx"])) / float(ci["fx"])
+        Y = (v - float(ci["cy"])) / float(ci["fy"])
+        th = np.arctan2(X, 1.0) + yaw
+        ph = np.arctan2(Y, np.sqrt(X * X + 1.0)) + pit
+        m1 = (((th + np.pi) / (2.0 * np.pi) * W360) % W360).astype(np.float32)
+        # UNIFORM-ANGULAR pano: W/(2pi) px/rad on BOTH axes (1920x640 = 360x120 deg, NOT +/-90),
+        # matching the batch core's equirect model. The old (ph+pi/2)/pi*H mapping stretched the
+        # pinhole 1.5x vertically (true fy ~780 vs the config's 520).
+        m2 = np.clip(ph * W360 / (2.0 * np.pi) + H360 / 2.0, 0, H360 - 1).astype(np.float32)
+        return m1, m2
+
     def _process(self, cloud_msg: PointCloud2, image_msg: Image, last_scan_msg: PointCloud2 = None):
         a = self.args
         # CAPTURE-TIME pose: lock this frame's world transform to the CLOUD's timestamp, sampled ONCE,
         # so inference latency (jitter from a co-running pipeline) can't drift the placement. Used for
         # every world transform below instead of re-fetching the ever-newer "latest" pose.
         self._frame_pose = self._pose_at(cloud_msg.header.stamp)
+        # Arm the batch core's world-coordinate debug-ply writer for THIS frame (spill tracks
+        # and any synchronous ply saves; the async keysave writer re-arms per saved item).
+        bsp._WORLD_SAVE_POSE = self._frame_pose
         # STALE-POSE / SYNC alarms: a stuck pose feed or an image far from the cloud stamp rotates
         # the whole solve into the map (planes appear where the robot USED to be / at a slanted yaw).
         _gap = float(getattr(self, "_pose_match_gap", 0.0))
@@ -903,7 +1411,21 @@ class GlassKillerNode(Node):
         H, W = image_msg.height, image_msg.width
         bgr = np.frombuffer(bytes(image_msg.data), dtype=np.uint8).reshape(H, W, -1)[:, :, :3]
         bgr = np.ascontiguousarray(bgr)
+        pano_bgr = bgr                                  # keep the raw pano for save_input
         H_orig, W_orig = bgr.shape[:2]
+        # GK-PINHOLE mode: remap pano -> pinhole (deterministic, same pose/stamp) and hand the
+        # detector the pinhole view; the batch core's _PINHOLE global handles all geometry.
+        if getattr(self, "_pin_det_cfg", None) is not None:
+            if self._pin_det_maps is None or self._pin_det_wh != (W_orig, H_orig):
+                self._pin_det_maps = self._build_pin_det_maps(W_orig, H_orig)
+                self._pin_det_wh = (W_orig, H_orig)
+            bgr = cv2.remap(pano_bgr, self._pin_det_maps[0], self._pin_det_maps[1],
+                            interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+            H_orig, W_orig = bgr.shape[:2]              # downstream sizes = detector image
+            # publish the DETECTOR'S pinhole view so rviz shows what the method actually sees
+            if not hasattr(self, "pub_pinhole_img"):
+                self.pub_pinhole_img = self.create_publisher(Image, "/glass_killer/pinhole_image", 2)
+            self._publish_image(self.pub_pinhole_img, bgr)
         pil_img = PILImage.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
         _pt("rgb")
 
@@ -1195,6 +1717,9 @@ class GlassKillerNode(Node):
         self._sam_floor_cam = None                     # this frame's floor points (cam frame)
         _floor_full = None                             # this frame's 2D floor mask (for the edge-only seed-clear)
         _floor_xyz = None
+        _ft = {}; _ft0 = time.perf_counter()
+        def _fmark(name):
+            _ft[name] = time.perf_counter() - _ft0
         if self.use_terrain_floor and self._frame_pose is not None:
             # FLOOR evidence from the autonomy stack's REGISTERED /terrain_map instead of the SAM3
             # floor decode (saves the 2nd decode, ~0.19s/frame). Terrain intensity = height above
@@ -1226,9 +1751,11 @@ class GlassKillerNode(Node):
                         _d2 = ((_P2 - (_a + _t[:, None] * _ab)) ** 2).sum(axis=1)
                         _keep &= _d2 > _clear * _clear
                     _fw = _fw[_keep]
+                _fmark("clear_band")
                 if len(_fw):
                     _floor_xyz = bsp._world_to_cam(np.asarray(_fw, np.float64),
                                                    self._frame_pose).astype(np.float32)
+            _fmark("to_cam")
             # 2D floor mask (edge-only seed-clear): project the cam-frame floor points into the pano
             if len(_floor_xyz):
                 _fu, _fv, _fr = bsp._cam_pts_to_pano_uv(_floor_xyz.astype(np.float64), W_orig, H_orig,
@@ -1239,6 +1766,7 @@ class GlassKillerNode(Node):
                 _floor_full[_fv, _fu] = True
                 _floor_full = cv2.dilate(_floor_full.astype(np.uint8),
                                          np.ones((9, 9), np.uint8)).astype(bool)
+                _fmark("mask_dilate")
         elif self._floor_feats is not None:
             self._sam3_running = True
             try:
@@ -1262,10 +1790,18 @@ class GlassKillerNode(Node):
         if _floor_xyz is not None:
             _fpose = self._frame_pose
             self._plane_tracker.accumulate_floor(_floor_xyz, _fpose)
+            _fmark("accum_cur")
             if self.enable_final_map:                 # overview map keeps its own floor accumulation
                 self._final_tracker.accumulate_floor(_floor_xyz, _fpose)
+            _fmark("accum_final")
             floor_gate_xyz = self._plane_tracker.floor_points_near_camera_cam(
                 _fpose, float(getattr(a, "floor_accum_query_radius_m", 8.0)))
+            _fmark("query_near")
+        if _ft:
+            _fp = "  ".join(f"{k}={int(1000*(v - p0))}ms" for (k, v), p0 in
+                            zip(_ft.items(), [0.0] + list(_ft.values())[:-1]))
+            self.get_logger().info(f"    floor[{_fp}]", throttle_duration_sec=10.0)
+        if _floor_xyz is not None:
             self._sam_floor_cam = _floor_xyz               # THIS frame's floor points (cam frame)
         _pt("floor")
         _t_clench = time.perf_counter()
@@ -1325,7 +1861,20 @@ class GlassKillerNode(Node):
             "door_declared": set(int(x) for x in door_declared),
             "door_skipped": set(int(x) for x in door_skipped),
             "align_debug": align_debug,
+            "pose": self._frame_pose,   # (R_body, T) -- world pose for the debug PLY writers
         }
+        # GT-ALIGN: accumulate a small live obstacle cloud (world frame) so the GT overlay can be
+        # ICP-registered onto THIS session's map (recorded and live SLAM frames rarely coincide).
+        if getattr(self, "_gt_cloud_msg", None) is not None and not getattr(self, "_gt_aligned", True):
+            try:
+                _pw = bsp._cam_to_world(xyz_cam_all.astype(np.float64), self._frame_pose)
+                _gz = float(np.percentile(_pw[:, 2], 3))
+                _pw = _pw[_pw[:, 2] > _gz + 0.3]              # obstacles only (drop floor)
+                if len(_pw) > 1500:
+                    _pw = _pw[np.random.default_rng(0).choice(len(_pw), 1500, replace=False)]
+                self._live_world_buf.append(_pw.astype(np.float32))
+            except Exception:
+                pass
         self._recent.append(item)                     # rolling last-5 buffer
         _pt("save")                                   # close out packaging so global_map is isolated
 
@@ -1365,6 +1914,33 @@ class GlassKillerNode(Node):
                                       float(tp.v0) if tp.v0 is not None else 0.0,
                                       float(tp.v1) if tp.v1 is not None else 2.0)
                         for tp in self._plane_tracker.planes}
+            # PARALLEL overview map: the FINAL tracker is an independent object reading the SAME
+            # read-only inputs (verified: no in-place writes to seeds/cloud/masks/args; separate
+            # instance state), so its update runs CONCURRENTLY with the current-map tracker here
+            # and is joined+published below at THIS frame -> identical outputs/order, no planner
+            # -feed lag. GIL caps the win to the cKDTree/large-numpy portions that release it;
+            # the t_cur/t_fin split on the inference line shows the realized overlap.
+            _final_box = {}
+            def _run_final_tracker():
+                if not self.enable_final_map:
+                    return
+                _tf0 = time.perf_counter()
+                try:
+                    self._final_tracker.update_from_frame(
+                        clench_by_mask, seed_records, pose_tuple, mask_ray_records=mask_ray_records,
+                        floor_cam=floor_gate_xyz, scene_cam=pc_xyz, floor_world=floor_world,
+                        obst_world=obst_world, glass_mask=_glass_mask,
+                        img_wh=(W_orig, H_orig), pano_offset=float(a.pano_pixel_offset))
+                    _final_box["tracks"] = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
+                                (int(tp.color[0]), int(tp.color[1]), int(tp.color[2])),
+                                bool(tp.fixed), int(tp.mask)) for tp in self._final_tracker.planes]
+                    _final_box["vr"] = [(tp.v0, tp.v1) for tp in self._final_tracker.planes]
+                except Exception as e:
+                    _final_box["err"] = e
+                _final_box["dt"] = time.perf_counter() - _tf0
+            _final_thread = threading.Thread(target=_run_final_tracker, name="final_tracker", daemon=True)
+            _final_thread.start()
+            _tc0 = time.perf_counter()
             try:
                 tracker_logs = self._plane_tracker.update_from_frame(
                     clench_by_mask, seed_records, pose_tuple, mask_ray_records=mask_ray_records,
@@ -1399,28 +1975,43 @@ class GlassKillerNode(Node):
                     #  plane_tracker_log.txt and the reproject panels; evictions still log [EVICT])
             except Exception as e:
                 self.get_logger().warn(f"[global-map] update failed: {e}", throttle_duration_sec=5.0)
+            # canonical-run recording + trajectory-anchored GT (no-op unless configured)
+            if self._canon_dir or self._canon_traj is not None:
+                try:
+                    self._canonical_tick(pose_tuple, pc_xyz, item.get("tracker_logs"), _pre_geo)
+                except Exception as e:
+                    self.get_logger().warn(f"[canon] tick failed: {e}", throttle_duration_sec=5.0)
             tracks = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
                        (int(tp.color[0]), int(tp.color[1]), int(tp.color[2])),
                        bool(tp.fixed), int(tp.mask)) for tp in self._plane_tracker.planes]
             track_vr = [(tp.v0, tp.v1) for tp in self._plane_tracker.planes]
+            # eviction mirror: current-tracker pids that vanished this frame -> suppress their
+            # segment in the FINAL-sourced obstacle feeds (see evict_suppress_s)
+            _now_m = time.monotonic()
+            _cur_pids = {int(tp.pid): (np.asarray(tp.p0[:2], np.float64),
+                                       np.asarray(tp.p1[:2], np.float64))
+                         for tp in self._plane_tracker.planes if hasattr(tp, "pid")}
+            for _pid, (_sa, _sb) in self._prev_cur_pids.items():
+                if _pid not in _cur_pids:
+                    self._evict_suppress.append((_sa, _sb, _now_m))
+            self._prev_cur_pids = _cur_pids
             self._publish_global_planes(cloud_msg.header, tracks, pose_tuple, track_vr)
             if _want_panel:                           # world seed centroids are ONLY for the top-down image panels
                 seed_centroids = self._plane_tracker.world_seed_centroids()
-            # FINAL / OVERVIEW map: same detections, its own accumulation, looser (5 m) spill radius.
+            _cur_trk_dt = time.perf_counter() - _tc0
+            # FINAL / OVERVIEW map: join the concurrent update and publish at THIS frame (same
+            # detections, its own accumulation, looser 5 m spill radius). Publishing here (main
+            # thread, after publish_global) preserves the original topic order & the /added_obstacles
+            # planner feed timing -- only the UPDATE compute overlapped the current-map tracker.
             if self.enable_final_map:
-                try:
-                    self._final_tracker.update_from_frame(
-                        clench_by_mask, seed_records, pose_tuple, mask_ray_records=mask_ray_records,
-                        floor_cam=floor_gate_xyz, scene_cam=pc_xyz, floor_world=floor_world,
-                        obst_world=obst_world, glass_mask=_glass_mask,
-                        img_wh=(W_orig, H_orig), pano_offset=float(a.pano_pixel_offset))
-                    ftracks = [(tp.apex.copy(), tp.p0.copy(), tp.p1.copy(),
-                                (int(tp.color[0]), int(tp.color[1]), int(tp.color[2])),
-                                bool(tp.fixed), int(tp.mask)) for tp in self._final_tracker.planes]
-                    ftrack_vr = [(tp.v0, tp.v1) for tp in self._final_tracker.planes]
-                    self._publish_final_planes(cloud_msg.header, ftracks, pose_tuple, ftrack_vr)
-                except Exception as e:
-                    self.get_logger().warn(f"[final-map] update failed: {e}", throttle_duration_sec=5.0)
+                _final_thread.join()
+                if "err" in _final_box:
+                    self.get_logger().warn(f"[final-map] update failed: {_final_box['err']}",
+                                           throttle_duration_sec=5.0)
+                elif "tracks" in _final_box:
+                    self._publish_final_planes(cloud_msg.header, _final_box["tracks"],
+                                               pose_tuple, _final_box["vr"])
+            self._trk_split = (_cur_trk_dt, float(_final_box.get("dt", 0.0)))
             _pt("global_map")                         # accumulation update + plane cloud publish
             if self.save_local_tug and pose_tuple is not None:
                 try:
@@ -1476,19 +2067,30 @@ class GlassKillerNode(Node):
             except queue.Full:
                 self.get_logger().warn("[debug-save] saver busy; dropped this frame's debug visuals",
                                        throttle_duration_sec=5.0)
-        if self._input_q is not None:                 # save the RAW input for offline batch replay
-            with self._lock:
-                pose = self._latest_pose
+        _canon_save = bool(self._record_run and getattr(self, "_canon_placed_now", False)
+                           and self._canon_dir and self._input_q_canon is not None)
+        if self._input_q is not None or _canon_save:  # save the RAW input for offline batch replay
+            # CAPTURE-TIME pose (the pose inference itself used), NOT the latest pose at save
+            # time -- the latest-pose version lagged by processing latency, shifting every
+            # saved frame by robot-speed x latency (the "registered cloud drifts each pose"
+            # bug seen while annotating).
             pose7 = None
-            if pose is not None:
-                p = pose.pose.position; q = pose.pose.orientation
-                pose7 = (float(p.x), float(p.y), float(p.z), float(q.x), float(q.y), float(q.z), float(q.w))
+            if self._frame_pose is not None:
+                _Rb, _Tb = self._frame_pose
+                _q = _R_to_quat(_Rb)
+                pose7 = (float(_Tb[0]), float(_Tb[1]), float(_Tb[2]),
+                         float(_q[0]), float(_q[1]), float(_q[2]), float(_q[3]))
             # Per-pixel RANGE map (metres, camera frame) for the pano: the cloud projected to (u,v), nearest
             # range per pixel. This IS the depth image that corresponds 1:1 to rgb_{fid}.png.
             _depth_m = (scene_depth if scene_depth is not None
                         else bsp._build_scene_depth_map(ui, vi, rr, W_orig, H_orig))
             try:
-                self._input_q.put_nowait((fid, xyz_raw, bgr, pose7, _depth_m))
+                if self._input_q is not None:
+                    self._input_q.put_nowait((fid, xyz_raw, pano_bgr, pose7, _depth_m,
+                                              self.input_save_dir))
+                if _canon_save:                       # frame where a plane was PLACED -> canonical
+                    self._input_q_canon.put_nowait((fid, xyz_raw, pano_bgr, pose7, _depth_m,
+                                                    os.path.join(self._canon_dir, "placed_input")))
             except queue.Full:
                 self.get_logger().warn("[input-save] saver busy; dropped this frame's input",
                                        throttle_duration_sec=5.0)
@@ -1513,10 +2115,16 @@ class GlassKillerNode(Node):
                           "big_overlay", "rays", "seed_extract", "small_overlay", "assign", "accum_seed",
                           "seed_pub", "scene_depth", "floor", "clench", "publish_planes", "save",
                           "global_map", "empty_cache"))
+        _sc, _sf = getattr(self, "_trk_split", (0.0, 0.0))
+        _split = f"  [global_map split: t_cur={_sc * 1e3:.0f}ms || t_fin={_sf * 1e3:.0f}ms]" if _sf > 0 else ""
+        _es = getattr(self._plane_tracker, "_evict_split", None)
+        if _es:
+            _split += (f"  [cur-tracker: merge={_es[0]*1e3:.0f}ms  ground_evict={_es[1]*1e3:.0f}ms  "
+                       f"spill_evict={_es[2]*1e3:.0f}ms]")
         self.get_logger().info(
             f"inference {time.perf_counter() - t_start:.2f}s  planes={placed}"
             f"{('  ' + accum_note) if accum_note else ''}\n"
-            f"    PHASES: {pbrk}\n"
+            f"    PHASES: {pbrk}{_split}\n"
             f"    clench[{cbrk}]")
 
     def _pose_tuple(self):
@@ -1584,7 +2192,7 @@ class GlassKillerNode(Node):
         out = Header()
         out.stamp = src_header.stamp
         out.frame_id = self._plane_hist[-1][2]         # frame of the retained (world) points
-        self.pub_planes.publish(_make_xyzrgb_cloud(out, out_xyz, out_rgb))
+        self.pub_planes.publish(_make_xyzrgb_cloud(out, out_xyz, _viz_recolor(out_rgb)))
 
     def _publish_seeds(self, src_header: Header, xyz: np.ndarray, rgb: np.ndarray):
         self._publish_stacked(self.pub_seeds, self._seed_hist, src_header, xyz, rgb)
@@ -1644,6 +2252,7 @@ class GlassKillerNode(Node):
             hh = 0.5 * float(self.global_plane_height_m)
             base = float(np.dot(np.asarray(p0, np.float64), up))
             v0, v1 = base - hh, base + hh
+        v0 = float(v0) - max(0.0, float(self.obstacle_extend_bottom_m))
         t_in = min(0.45, (end_inset / length) if length > 1e-6 else 0.0)   # cap so a short wall survives
         nu = max(2, int(np.ceil(length * (1.0 - 2.0 * t_in) / grid_m)) + 1)
         nv = max(2, int(np.ceil((v1 - v0) / grid_m)) + 1)
@@ -1687,7 +2296,7 @@ class GlassKillerNode(Node):
             patch = bsp._make_plane_patch_from_quad_corners(corners, su, sv).astype(np.float32)
             xyz_parts.append(patch)
             rgb_parts.append(np.tile(np.array([[r, g, b]], np.uint8), (patch.shape[0], 1)))
-            wall = self._track_wall_patch(p0, p1, vr, up, float(self.global_plane_grid_m),
+            wall = self._track_wall_patch(p0, p1, vr, up, float(self.obstacle_grid_m),
                                           end_inset=float(self.obstacle_end_inset_m))
             oxyz_parts.append(wall)
             orgb_parts.append(np.tile(np.array([[r // 2, g // 2, b // 2]], np.uint8),
@@ -1704,28 +2313,43 @@ class GlassKillerNode(Node):
             _gx = np.concatenate([g[1] for g in self._evict_ghosts], axis=0)
             xyz = np.concatenate([xyz, _gx], axis=0)
             rgb = np.concatenate([rgb, np.zeros((_gx.shape[0], 3), np.uint8)], axis=0)
-        self.pub_global_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+        self.pub_global_planes.publish(_make_xyzrgb_cloud(out, xyz, _viz_recolor(rgb)))
         # Drive /glass_killer/planes from the TRACKER too, so an EVICTED plane disappears from BOTH
         # topics (the per-frame _publish_planes is skipped while the global map is on).
-        self.pub_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+        self.pub_planes.publish(_make_xyzrgb_cloud(out, xyz, _viz_recolor(rgb)))
         oxyz = (np.concatenate(oxyz_parts, 0).astype(np.float32)
                 if oxyz_parts else np.empty((0, 3), np.float32))
         orgb = (np.concatenate(orgb_parts, 0).astype(np.uint8)
                 if orgb_parts else np.empty((0, 3), np.uint8))
-        self.pub_obstacle_walls.publish(_make_xyzrgb_cloud(out, oxyz, orgb))
+        self.pub_obstacle_walls.publish(_make_xyzrgb_cloud(out, oxyz, _viz_recolor(orgb)))
         # --- obstacle injection (only once poses arrive: tracker world == /state_estimation frame) ---
         if pose is not None:
-            self._latest_wall_xyz = oxyz                   # cached for the scan-rate republish timer
-            if self.obstacle_mode in ("scan", "both"):     # let terrain-analysis decide (height-aware)
-                self.pub_scan_obstacles.publish(_make_xyzi_cloud(out, oxyz, 0.0))
-            if self.publish_added_obstacles and self.obstacle_mode in ("added", "both"):
-                self.pub_added_obstacles.publish(_make_xyzi_cloud(out, oxyz, 200.0))
+            # CURRENT-map walls, STABILIZED: only points whose 0.3m voxel also existed in the
+            # LAST frame's current walls join the scan union -- a plane must survive 2
+            # consecutive frames before it blocks, so single-frame misplacements (the no-path
+            # burst source) never reach the planner, at the cost of ~1 frame extra latency.
+            _pv = getattr(self, "_cur_wall_vox_prev", None)
+            if oxyz.shape[0] and _pv is not None:
+                _kk = np.floor(oxyz / 0.3).astype(np.int64)
+                _keep = np.fromiter((tuple(k) in _pv for k in _kk), bool, len(_kk))
+                self._cur_wall_xyz = oxyz[_keep]
+            else:
+                self._cur_wall_xyz = np.empty((0, 3), np.float32)
+            self._cur_wall_vox_prev = ({tuple(k) for k in np.floor(oxyz / 0.3).astype(np.int64)}
+                                       if oxyz.shape[0] else set())
+            if not (self.obstacle_from_final and self.enable_final_map):
+                self._latest_wall_xyz = oxyz               # cached for the scan-rate republish timer
+                if self.obstacle_mode in ("scan", "both"): # let terrain-analysis decide (height-aware)
+                    self.pub_scan_obstacles.publish(_make_xyzi_rgb_cloud(out, oxyz, 199.0))
+            if (self.publish_added_obstacles and self.obstacle_mode in ("added", "both")
+                    and not (self.obstacle_from_final and self.enable_final_map)):
+                self.pub_added_obstacles.publish(_make_xyzi_rgb_cloud(out, oxyz, 200.0))
 
     def _publish_final_planes(self, src_header: Header, tracks, pose, track_vr=None):
         """Publish the FINAL/OVERVIEW map's accumulated tracks as the colored plane visual only, on
         /glass_killer/final_global_planes. Same colored-patch style as the current map's global_planes,
-        but NO obstacle injection -- the overview map is a viewing aid; the planner still uses the
-        current map's obstacles."""
+        and, when obstacle_from_final (default), ALSO the /added_obstacles planner feed --
+        the persistence-biased map is what navigation consumes."""
         out = Header(); out.stamp = src_header.stamp; out.frame_id = "map"
         a = self.args
         su, sv = int(a.plane_patch_samples_u), int(a.plane_patch_samples_v)
@@ -1752,7 +2376,49 @@ class GlassKillerNode(Node):
                if xyz_parts else np.empty((0, 3), np.float32))
         rgb = (np.concatenate(rgb_parts, 0).astype(np.uint8)
                if rgb_parts else np.empty((0, 3), np.uint8))
-        self.pub_final_global_planes.publish(_make_xyzrgb_cloud(out, xyz, rgb))
+        self.pub_final_global_planes.publish(_make_xyzrgb_cloud(out, xyz, _viz_recolor(rgb)))
+        # FINAL-map planner feed: dense metric walls from the persistent tracks
+        if self.obstacle_from_final and pose is not None:
+            _wparts = []
+            for ti, (apex, p0, p1, color, fixed, mask) in enumerate(tracks):
+                vrf = track_vr[ti] if track_vr is not None and ti < len(track_vr) else None
+                _wparts.append(self._track_wall_patch(
+                    p0, p1, vrf, up, float(self.obstacle_grid_m),
+                    end_inset=float(self.obstacle_end_inset_m)))
+            _wxyz = (np.concatenate(_wparts, 0).astype(np.float32)
+                     if _wparts else np.empty((0, 3), np.float32))
+            # apply the eviction-mirror suppression to the FINAL-sourced walls
+            _now_m = time.monotonic()
+            self._evict_suppress = [e for e in self._evict_suppress
+                                    if _now_m - e[2] < self.evict_suppress_s]
+            if _wxyz.shape[0] and self._evict_suppress:
+                _lat2 = float(self.evict_suppress_lat_m) ** 2
+                _P2 = _wxyz[:, :2].astype(np.float64)
+                _keep = np.ones(len(_wxyz), bool)
+                for _sa, _sb, _t0 in self._evict_suppress:
+                    _ab = _sb - _sa
+                    _L2 = float(_ab @ _ab)
+                    if _L2 < 1e-9:
+                        continue
+                    _tt = np.clip(((_P2 - _sa) @ _ab) / _L2, 0.0, 1.0)
+                    _d2 = ((_P2 - (_sa + _tt[:, None] * _ab)) ** 2).sum(axis=1)
+                    _keep &= _d2 > _lat2
+                _wxyz = np.ascontiguousarray(_wxyz[_keep])
+            if self.publish_added_obstacles and self.obstacle_mode in ("added", "both"):
+                self.pub_added_obstacles.publish(_make_xyzi_rgb_cloud(out, _wxyz, 200.0))
+            if self.obstacle_mode in ("scan", "both"):
+                # scan injection = FINAL walls (stable) UNION CURRENT walls (immediate): a
+                # just-placed pane blocks now instead of after final-tracker confirmation
+                _cur = getattr(self, "_cur_wall_xyz", None)
+                if _cur is not None and _cur.shape[0]:
+                    _wxyz = np.concatenate([_wxyz, _cur], 0) if _wxyz.shape[0] else _cur
+                if _wxyz.shape[0]:
+                    _sv = max(0.05, self.obstacle_scan_voxel_m)
+                    _kk, _idx = np.unique(np.floor(_wxyz / _sv).astype(np.int64),
+                                          axis=0, return_index=True)
+                    _wxyz = np.ascontiguousarray(_wxyz[_idx])
+                self._latest_wall_xyz = _wxyz
+                self.pub_scan_obstacles.publish(_make_xyzi_rgb_cloud(out, _wxyz, 199.0))
 
     def _save_local_tug_view(self, fid, pose):
         """Per-frame PNG of the seed-vs-floor tug in a local window (+/- local_tug_half cells) around the
@@ -1813,13 +2479,33 @@ class GlassKillerNode(Node):
         cv2.putText(img, hdr, (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1, cv2.LINE_AA)
         cv2.imwrite(os.path.join(self.local_tug_dir, f"localtug_{fid:06d}.png"), img)
 
-    def _republish_scan_obstacles(self):
-        """Keep the glass points fresh in terrain-analysis's rolling voxel grid between inferences
-        (scan mode). Re-emits the last wall cloud onto the scan topic at obstacle_scan_hz."""
-        if self.obstacle_mode not in ("scan", "both") or self._latest_wall_xyz.shape[0] == 0:
-            return
-        hdr = Header(); hdr.stamp = self.get_clock().now().to_msg(); hdr.frame_id = "map"
-        self.pub_scan_obstacles.publish(_make_xyzi_cloud(hdr, self._latest_wall_xyz, 0.0))
+    def _scan_obstacle_pump(self):
+        """Keep the glass points fresh in terrain-analysis's rolling voxel grid (scan mode).
+        Re-emits the last wall cloud onto the scan topic at obstacle_scan_hz, from its OWN thread
+        so inference can't starve it. Stamped in the SENSOR/BAG clock, extrapolated: latest pose
+        stamp + wall time elapsed since that pose arrived -- pose callbacks are also blocked
+        during inference, and a stamp staler than terrain's 2s decay drops the points on arrival
+        (a wall-clock stamp is worse still: it desyncs terrain's whole decay reference)."""
+        period = 1.0 / max(0.5, float(self.obstacle_scan_hz))
+        while rclpy.ok():
+            time.sleep(period)
+            if self.obstacle_mode not in ("scan", "both"):
+                continue
+            wall = self._latest_wall_xyz
+            if wall.shape[0] == 0:
+                continue
+            with self._lock:
+                lp, mono = self._latest_pose, self._pose_recv_mono
+            if lp is None:
+                continue
+            t = (float(lp.header.stamp.sec) + float(lp.header.stamp.nanosec) * 1e-9
+                 + max(0.0, time.monotonic() - mono))
+            hdr = Header(); hdr.frame_id = "map"
+            hdr.stamp.sec = int(t); hdr.stamp.nanosec = int((t - int(t)) * 1e9)
+            try:
+                self.pub_scan_obstacles.publish(_make_xyzi_rgb_cloud(hdr, wall, 199.0))
+            except Exception:
+                pass
 
     def _render_global_panel(self, data):
         """Two-panel top-down (ported from the batch process_frame): LEFT = THIS frame's placed planes
@@ -2029,29 +2715,30 @@ class GlassKillerNode(Node):
         except Exception as e:
             self.get_logger().warn(f"[input-save] could not write CONVENTIONS.md: {e}")
 
-    def _input_saver_worker(self):
+    def _input_saver_worker(self, q=None):
+        q = q if q is not None else self._input_q
         while rclpy.ok():
-            got = self._input_q.get()
+            got = q.get()
             if got is None:
                 break
-            fid, xyz_raw, bgr, pose7, depth_m = got
+            fid, xyz_raw, bgr, pose7, depth_m, outdir = got
             try:
                 xyz = np.asarray(xyz_raw, np.float32)
                 rgb = np.full((xyz.shape[0], 3), 128, np.uint8)   # placeholder color; batch recomputes
                 bsp.write_ply_xyzrgb_ascii(
-                    os.path.join(self.input_save_dir, f"cloud_{fid:06d}.ply"), xyz, rgb)
-                cv2.imwrite(os.path.join(self.input_save_dir, f"rgb_{fid:06d}.png"), bgr)
+                    os.path.join(outdir, f"cloud_{fid:06d}.ply"), xyz, rgb)
+                cv2.imwrite(os.path.join(outdir, f"rgb_{fid:06d}.png"), bgr)
                 if depth_m is not None:                           # per-pixel RANGE (m) -> uint16 PNG in MILLIMETRES
                     dmm = np.clip(np.nan_to_num(np.asarray(depth_m, np.float32), nan=0.0) * 1000.0,
                                   0, 65535).astype(np.uint16)     # 0 = no cloud point at that pixel
-                    cv2.imwrite(os.path.join(self.input_save_dir, f"depth_{fid:06d}.png"), dmm)
+                    cv2.imwrite(os.path.join(outdir, f"depth_{fid:06d}.png"), dmm)
                 if pose7 is not None:                             # px py pz qx qy qz qw (sensor in map)
-                    with open(os.path.join(self.input_save_dir, f"pose_{fid:06d}.txt"), "w") as pf:
+                    with open(os.path.join(outdir, f"pose_{fid:06d}.txt"), "w") as pf:
                         pf.write(" ".join(f"{v:.6f}" for v in pose7) + "\n")
             except Exception as e:
                 self.get_logger().error(f"[input-save] frame {fid} failed: {e}")
             finally:
-                self._input_q.task_done()
+                q.task_done()
 
     # ---- async debug-visual saver (runs on its own thread, off the algorithm) ---- #
     def _debug_saver_worker(self):
@@ -2162,6 +2849,14 @@ class GlassKillerNode(Node):
         os.makedirs(frame_dir, exist_ok=True)
         bgr = it["bgr"]
         full = bool(getattr(self, "keysave_full", True))
+        # WORLD-coordinate debug plys: the batch's _save_points_ply SKIPS entirely when
+        # _WORLD_SAVE_POSE is unset (debug50 world-save contract). Set it from THIS frame's
+        # captured pose so every custom ply (seeds/scene/floor/rays/planes/tries/...) is
+        # written, in map coordinates, exactly like the batch replays.
+        bsp._WORLD_SAVE_POSE = it.get("pose")
+        if bsp._WORLD_SAVE_POSE is None:
+            self.get_logger().warn(f"[keysave] frame {fid}: no pose captured -- debug PLYs "
+                                   f"will be SKIPPED (pngs only)")
         scene_depth = None
         if full:
             jq = int(getattr(a, "jpeg_quality", 92))
@@ -2171,6 +2866,15 @@ class GlassKillerNode(Node):
             if scene_depth is None and it.get("rr") is not None:
                 scene_depth = bsp._build_scene_depth_map(it["ui"], it["vi"], it["rr"], it["W"], it["H"])
 
+            # CORNER RAY POINTS overlay: each big mask's 4 quad corners drawn in the MASK's
+            # color (filled dots + connecting quad), off-image corners clamped to the border
+            # with an annotation so degenerate quads are visible instead of silently absent.
+            try:
+                self._save_corner_ray_points(
+                    os.path.join(frame_dir, f"corner_rays_frame{fid:06d}.png"),
+                    bgr, it["big_masks_full"], it["mask_ray_records"])
+            except Exception as e:
+                self.get_logger().warn(f"[keysave] corner-ray overlay failed for frame {fid}: {e}")
             # big-mask overlay PNG (masks_frame*, same as the batch)
             bsp._save_big_mask_debug_image(
                 os.path.join(frame_dir, f"masks_frame{fid:06d}.png"),
@@ -2275,6 +2979,43 @@ class GlassKillerNode(Node):
                 os.path.join(frame_dir, f"topdown_horiz_pillars_frame{fid:06d}.png"),
                 it["big_idx"], _hbm, it["seed_records"], it["mask_ray_records"], a)
 
+    def _save_corner_ray_points(self, path, bgr, big_masks_full, mask_ray_records):
+        """Per big mask: the 4 support-quad corners (TL,TR,BR,BL) as filled dots in the mask's
+        color, connected as a quad. Off-image corners are clamped to the border and annotated
+        with their true (u,v) so a degenerate/escaped quad is immediately visible."""
+        H, W = bgr.shape[:2]
+        vis = (bgr.astype(np.float32) * 0.55).astype(np.uint8)
+        LBL = ("TL", "TR", "BR", "BL")
+        for bi, rec in (mask_ray_records or {}).items():
+            if rec is None:
+                continue
+            C = np.asarray(rec.get("corners_uv", []), np.float64).reshape(-1, 2)
+            if C.shape[0] != 4:
+                continue
+            col = tuple(int(x) for x in np.asarray(rec["color_rgb"])[::-1])
+            mk = (big_masks_full or {}).get(int(bi))
+            if mk is not None and np.asarray(mk).any():
+                cont, _ = cv2.findContours(np.asarray(mk, np.uint8), cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(vis, cont, -1, col, 1)
+            P = []
+            for k in range(4):
+                u, v = float(C[k][0]), float(C[k][1])
+                cu = int(np.clip(u, 4, W - 5)); cv_ = int(np.clip(v, 4, H - 5))
+                off = (u < 0 or u >= W or v < 0 or v >= H)
+                P.append((cu, cv_))
+                cv2.circle(vis, (cu, cv_), 7 if off else 5, col, -1)
+                if off:                                     # escaped corner: ring + true coords
+                    cv2.circle(vis, (cu, cv_), 11, (0, 0, 255), 2)
+                    cv2.putText(vis, f"{LBL[k]}({u:.0f},{v:.0f})", (cu + 8, cv_ - 6),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1, cv2.LINE_AA)
+                else:
+                    cv2.putText(vis, f"m{int(bi)}{LBL[k]}", (cu + 6, cv_ - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
+            for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+                cv2.line(vis, P[a], P[b], col, 1, cv2.LINE_AA)
+        cv2.imwrite(path, vis)
+
     def _save_curve_repair_overlay(self, path, bgr, big_masks_full, mask_ray_records):
         """Per big mask: mask contour + the top/bottom through-corner great circles (through the
         FINAL corners) + corners as dots + the curve-repair verdict. Verdict colors: normal
@@ -2285,10 +3026,23 @@ class GlassKillerNode(Node):
 
         def _curve(vis_, n, u0, u1, col, thick):
             us = np.arange(int(u0), int(u1) + 1, 2, dtype=np.float64)
-            th = (us - W / 2.0 - po) * (2.0 * np.pi / W)
             ny = float(n[1])
             if abs(ny) < 1e-8 or us.size < 2:
                 return
+            if bsp._PINHOLE is not None:
+                # PINHOLE: the interpretation-plane trace n.ray=0 is a STRAIGHT image line
+                # v = cy - fy*(n2 + n0*X)/n1  (matches the batch's pinhole edge-line math).
+                _fx, _fy = bsp._PINHOLE["fx"], bsp._PINHOLE["fy"]
+                _cx, _cy = bsp._PINHOLE["cx"], bsp._PINHOLE["cy"]
+                X = (us - _cx) / _fx
+                vs = _cy - _fy * (float(n[2]) + float(n[0]) * X) / ny
+                ok = np.isfinite(vs) & (vs >= 0) & (vs < H)
+                pts = np.stack([us, vs], 1)
+                for s in np.split(np.arange(len(us)), np.where(np.diff(ok.astype(int)) != 0)[0] + 1):
+                    if len(s) > 1 and ok[s[0]]:
+                        cv2.polylines(vis_, [np.round(pts[s]).astype(np.int32)], False, col, thick, cv2.LINE_AA)
+                return
+            th = (us - W / 2.0 - po) * (2.0 * np.pi / W)
             ph = np.arctan(-(float(n[0]) * np.sin(th) + float(n[2]) * np.cos(th)) / ny)
             vs = H / 2.0 + po + ph * W / (2.0 * np.pi)
             ok = np.isfinite(vs) & (vs >= 0) & (vs < H)
@@ -2323,6 +3077,26 @@ class GlassKillerNode(Node):
                 elif status == "nofix-both":
                     col, thick = (0, 0, 255), 2
                 _curve(vis, n / nn, u0, u1, col, thick)
+            # SUPPORT-QUAD debug: the solid RANSAC edge segment that oriented the quad, in
+            # ORANGE (thick) with ringed endpoints -- shows exactly WHICH pixels the support
+            # construction trusted.
+            seg = rec.get("pin_support_seg")
+            if seg is not None:
+                a = (int(round(seg[0][0])), int(round(seg[0][1])))
+                b = (int(round(seg[1][0])), int(round(seg[1][1])))
+                # the USED RANSAC support line: dark halo + thick orange so it stands out from
+                # the thin curve traces; label says which mask edge d3 was derived from.
+                cv2.line(vis, a, b, (0, 0, 0), 6, cv2.LINE_AA)
+                cv2.line(vis, a, b, (0, 165, 255), 3, cv2.LINE_AA)
+                for q in (a, b):
+                    cv2.circle(vis, q, 6, (0, 0, 0), -1, cv2.LINE_AA)
+                    cv2.circle(vis, q, 5, (0, 165, 255), 2, cv2.LINE_AA)
+                _hs = rec.get("pin_hside") or "?"
+                _lb = f"RANSAC sup:{_hs}"
+                cv2.putText(vis, _lb, (a[0], max(14, a[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, (0, 0, 0), 3, cv2.LINE_AA)
+                cv2.putText(vis, _lb, (a[0], max(14, a[1] - 10)), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, (0, 165, 255), 1, cv2.LINE_AA)
             Cp = rec.get("corners_uv_pre")                     # BEFORE-repair corners: gray + pull-line
             if Cp is not None:
                 Cp = np.asarray(Cp, np.float64).reshape(-1, 2)
@@ -2346,7 +3120,8 @@ class GlassKillerNode(Node):
                         0.45, (0, 0, 0), 3, cv2.LINE_AA)
             cv2.putText(vis, txt, (int(xs.mean()), int(ys.mean())), cv2.FONT_HERSHEY_SIMPLEX,
                         0.45, (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.putText(vis, "curve repair: yellow/magenta=clean  GREEN=repaired line  RED=nofix-both  o=final corners",
+        cv2.putText(vis, "curve repair: yellow/magenta=clean  GREEN=repaired  RED=nofix-both  o=final corners  "
+                         "ORANGE=used RANSAC support line",
                     (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
         cv2.imwrite(path, vis)
 
@@ -2425,9 +3200,10 @@ class GlassKillerNode(Node):
                 _px = t.get("par_px")                          # pixel-space par defect (companion metric)
                 if _px is not None:
                     par_str += f" px={_px:.0f}"
+                _why = f"  why[{t['why']}]" if t.get("why") else ""
                 lines.append(
                     f"  {lbl:<16s}  cov={float(t.get('cov', 0.0)) * 100:5.1f}%  {par_str}  "
-                    f"par_ok={str(bool(t.get('par_ok'))):5s}  passed={str(bool(t.get('passed'))):5s}  "
+                    f"par_ok={str(bool(t.get('par_ok'))):5s}  passed={str(bool(t.get('passed'))):5s}{_why}  "
                     f"plane={w:.2f}x{h:.2f}m  occ={occ * 100:5.1f}%(f={o1 * 100:.0f}% b={o2 * 100:.0f}%)"
                     f"{floor_str}{mark}")
         with open(path, "w") as f:

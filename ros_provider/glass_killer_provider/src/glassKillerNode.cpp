@@ -208,7 +208,20 @@ void scanHandler(const sensor_msgs::msg::PointCloud2::ConstSharedPtr scanIn)
   g_have_scan_stamp.store(true, std::memory_order_release);
 
   scanCloud->clear();
-  pcl::fromROSMsg(*scanIn, *scanCloud);
+  {
+    // Drop GK's OWN injected glass points (marker intensity 199): with obstacle_mode
+    // scan/both they ride on /registered_scan for the planner stack, and feeding them
+    // back into the algorithm's input cloud self-confirms planes and poisons the
+    // floor/seed depth evidence near the glass line.
+    pcl::PointCloud<pcl::PointXYZI> scanXYZI;
+    pcl::fromROSMsg(*scanIn, scanXYZI);
+    scanCloud->reserve(scanXYZI.size());
+    for (const auto &p : scanXYZI.points) {
+      if (p.intensity > 198.5f && p.intensity < 199.5f) continue;
+      pcl::PointXYZ q; q.x = p.x; q.y = p.y; q.z = p.z;
+      scanCloud->push_back(q);
+    }
+  }
 
   // Sliding time-window accumulation: push this scan, drop scans older than
   // stackTimeWindow seconds, then rebuild the stack from what remains.

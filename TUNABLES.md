@@ -98,3 +98,29 @@ footprint that lands OUTSIDE the current glass mask.
 
 `doorway_gate=false` — the seed-vs-floor tug handles open doorways; the explicit
 doorway prompt/lock machinery is disabled.
+
+## 2026-09 additions (benchmark-frozen configuration)
+
+**Angle gate (single-view orientation verification)**
+- `--pinhole-dir-trust-min-span-px` — arming test: the gate only arms when the support quad's
+  edge families span enough pixels to make the interpretation-plane directions well-conditioned
+  (the 360 threshold is rescaled angularly from this value). Unarmed frames fall back to dv/dh.
+- `--dir-trust-min-cond` — conditioning floor for the direction solve.
+- `--clench-fallback-side-frac` — side tolerance for the dv/dh fallback when the gate is unarmed.
+- `--pinhole-edge-border-inlier-frac`, `--pinhole-vp-truncate`, `--pinhole-quad-support(-pct)` —
+  pinhole support-quad refinements (border-inlier filtering, vanishing-point truncation).
+
+**Solving / placement**
+- `--clench-small-fallback`, `--small-fallback-min-area-px`, `--small-fallback-topk` — small-pane
+  fallback solver; `--clench-h-height-from-mask` — pillar height from mask evidence.
+- `--extend-full-mask`, `--extend-mask-gap-px` — widen solved quads over mask parts dropped by
+  largest-component cleaning.
+- `--track-place-dist-max`, `--track-tug-max` — placement range cap and tug-eviction budget.
+
+**Launcher (run_glass_killer_full.sh)**
+- `RANGE_M=<m>` — one knob for sensing range: provider crop (`maxRange` launch arg), placement /
+  spill radii, plane-fit ceiling, node projection crop.
+- `PIPELINE=true` — 2-process split: background MAPPING node (owns the tracker) + foreground
+  PERCEPTION node (`pipeline_split/gk_node.py`, roles via `-p role:=mapping|perception`).
+- `RECORD_RUN=true` — canonical-run recording (trajectory + scene cloud + plane ledger),
+  env-overridable.
